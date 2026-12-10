@@ -1,0 +1,48 @@
+name: Windows 11 Vibe 3.2.2 supervised worker
+on:
+  push:
+    branches: [verify-48436-win11]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+    steps:
+      - name: Confirm Windows 11 client
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $os | Select-Object Caption, Version, BuildNumber, OSArchitecture, ProductType | Format-List
+          if ($os.ProductType -ne 1 -or $os.BuildNumber -as [int] -lt 22000 -or $os.Caption -notmatch 'Windows 11') { throw 'Windows 11 client required' }
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          architecture: x64
+      - name: Install and verify actual Vibe distribution
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check mistral-vibe==3.2.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -c "import platform,sys; print(platform.machine(), sys.version)"
+          vibe --version
+          (Get-Command vibe-app-server).Source
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: electron
+          cache-pnpm-store: 'false'
+      - name: Build PR host and CLI
+        shell: pwsh
+        run: |
+          pnpm run build:cli
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm run build:electron-vite
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Run supervised Chat journey
+        if: hashFiles('.github/verify-48436/journey.py') != ''
+        run: python .github/verify-48436/journey.py
