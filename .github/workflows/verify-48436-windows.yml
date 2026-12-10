@@ -39,10 +39,10 @@ jobs:
       - name: Build PR host and CLI
         shell: pwsh
         run: |
+          if (!(Test-Path node_modules/electron/dist/electron.exe)) { node node_modules/electron/install.js; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
           pnpm run build:cli
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           pnpm run build:electron-vite
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Run supervised Chat journey
-        if: hashFiles('.github/verify-48436/journey.py') != ''
         run: python .github/verify-48436/journey.py
