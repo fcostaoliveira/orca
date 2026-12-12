@@ -1,0 +1,275 @@
+name: Native bounded Vibe filesystem reader
+on:
+  push:
+    branches: [verify-62274-sidecar-native-1f9d63cfb3]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.os }} / native helper and Vibe readers
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+          - os: windows-11-arm
+            platform: win32-arm64
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      EXPECT_PLATFORM: ${{ matrix.platform }}
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm workflow overlay and check out the exact product
+        shell: pwsh
+        run: |
+          $sha = '1f9d63cfb39ad42d22637ffd7340ff64936c0229'
+          $tree = 'f764cc9b8648f8370cb87e879d6127a1b11bbe23'
+          if ((git rev-parse 'HEAD^') -ne $sha) { throw 'Incorrect parent revision' }
+          $delta = @(git diff --name-status $sha HEAD)
+          if ($delta.Count -ne 1 -or $delta[0] -ne "A`t.github/workflows/verify-62274-native-sidecar.yml") { throw 'Invalid overlay' }
+          Write-Host "EVIDENCE overlay $env:GITHUB_SHA $delta"
+          git checkout --detach $sha
+          if ($LASTEXITCODE -or (git rev-parse HEAD) -ne $sha -or (git rev-parse 'HEAD^{tree}') -ne $tree -or (git status --porcelain)) { throw 'Incorrect product worktree' }
+          Write-Host "EVIDENCE product $sha tree $tree"
+      - name: Identify Windows client
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "EVIDENCE OS $($os.Caption) $($os.Version), build $($os.BuildNumber), $($os.OSArchitecture), product type $($os.ProductType)"
+          if ($os.ProductType -ne 1 -or $os.Caption -notmatch 'Windows 11' -or $env:RUNNER_ARCH -ne 'ARM64') { throw 'Requires Windows 11 ARM64 client' }
+      - name: Identify Ubuntu host
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          . /etc/os-release
+          echo "EVIDENCE OS $PRETTY_NAME; kernel $(uname -r); arch $(uname -m)"
+          test "$ID" = ubuntu && test "$VERSION_ID" = 24.04 && test "$(uname -m)" = x86_64
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: none
+          cache-pnpm-store: 'false'
+          cache-pnpm-verification: 'false'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - name: Build production dependencies and Rust helper
+        shell: pwsh
+        run: |
+          node -e "if(process.platform+'-'+process.arch!==process.env.EXPECT_PLATFORM)throw Error('wrong Node platform'); console.log('EVIDENCE Node',process.version,process.platform,process.arch)"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustc -vV
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node config/scripts/workspace-package-build/build-workspace-packages.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node config/scripts/native-build/build-orca-sidecar.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Run real Bun reader on synthetic accounts in a path containing spaces
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'native reader fixture.ts'
+          @'
+          import assert from 'node:assert/strict'
+          import { spawnSync } from 'node:child_process'
+          import { createHash } from 'node:crypto'
+          import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises'
+          import os from 'node:os'
+          import { basename, join } from 'node:path'
+          import { pathToFileURL } from 'node:url'
+
+          const repo = await realpath(process.cwd())
+          const root = await mkdtemp(join(os.tmpdir(), 'orca bounded fixture '))
+          const home = join(root, 'fixture home')
+          const cache = join(root, 'Orca data')
+          await Promise.all([mkdir(home), mkdir(cache)])
+          delete process.env.ORCA_SIDECAR_BIN
+          delete process.env.ORCA_USE_RUST_WATCHER
+          Object.assign(process.env, {
+            HOME: home, USERPROFILE: home, VIBE_HOME: join(home, '.vibe'), APPDATA: join(home, 'roaming'),
+            LOCALAPPDATA: join(home, 'local'), ORCA_USER_DATA_PATH: cache, ORCA_DEV_USER_DATA_PATH: cache,
+            XDG_CONFIG_HOME: join(home, '.config'), ORCA_BACKGROUND_LAUNCH: '1',
+          })
+          process.chdir(root)
+          const source = (path: string) => import(pathToFileURL(join(repo, 'src/main', path + '.ts')).href)
+          const osKind = process.platform
+          const machine = process.arch
+          const summary = (s: string) => console.log('EVIDENCE ' + s)
+          const cases = async (label: string, run: () => Promise<void>) => {
+            await run()
+            console.log('PASS ' + label)
+          }
+          try {
+            assert(process.versions.bun, 'The fixture needs actual Bun')
+            const expected = process.env.EXPECT_PLATFORM
+            if (expected) assert.equal(osKind + '-' + machine, expected)
+            summary(JSON.stringify({os:os.type(),release:os.release(),machine:os.machine(),bun:process.versions.bun,platform:osKind,arch:machine}))
+            const discovery = await source('ipc/filesystem/watcher-process/child-lifecycle/rust-sidecar-discovery')
+            const helper = await discovery.startRustSidecarProbe()
+            const file = osKind === 'win32' ? 'orca-sidecar.exe' : 'orca-sidecar'
+            const built = join(repo, 'native/orca-sidecar/.build', osKind+'-'+machine, file)
+            await cases('normal helper discovery from outside the checkout',async () => {
+              assert.equal(helper,built)
+              const bytes=await readFile(helper)
+              if (osKind==='win32') {
+                const pe=bytes.readUInt32LE(60)
+                assert.equal(bytes.toString('ascii',pe,pe+4),'PE\0\0')
+                assert.equal(bytes.readUInt16LE(pe+4),machine==='arm64'?0xaa64:0x8664)
+              } else if (osKind==='linux') {
+                assert.equal(bytes.toString('hex',0,4),'7f454c46')
+                assert.equal(bytes.readUInt16LE(18),machine==='arm64'?183:62)
+              }
+              summary(JSON.stringify({discovered:helper,binarySha256:createHash('sha256').update(bytes).digest('hex')}))
+            })
+            const {boundedDirectoryNames} = await source('native-chat/transcript-filesystem/bounded-directory-names')
+            const {boundedBunDirectoryTree} = await source('native-chat/transcript-filesystem/bun-directory-names')
+            const {readVibeSessionReadings} = await source('mistral-vibe-analytics/session-readings')
+            const {readVibeStoredIdentity} = await source('mistral-vibe/vibe-stored-projection')
+            const {copyVibeHistoryStore} = await source('mistral-vibe/vibe-history-snapshot')
+            const {vibeStoreRevision} = await source('mistral-vibe/vibe-store-revision')
+            const {WslTranscriptFsProcessOperations} = await source('native-chat/transcript-filesystem/process/wsl-transcript-fs-process-operations')
+            const files = join(root, 'directory with space')
+            const empty = join(root, 'empty directory')
+            const level = 'nested folder'
+            const nested = 'nested file.txt'
+            const top = 'top file.json'
+            await mkdir(join(files, level), {recursive:true})
+            await mkdir(empty)
+            await writeFile(join(files,top),'a')
+            await writeFile(join(files,level,nested),'b')
+            const call = (path: string, limit: number, scope: string) => {
+              const output=spawnSync(helper,['bounded-directory-names',String(limit),path,scope],{encoding:'utf8',timeout:12500,windowsHide:true})
+              if(output.error) throw output.error
+              return {code:output.status, value:output.stdout.trim()?JSON.parse(output.stdout):null}
+            }
+            await cases('Rust shallow, recursive, zero, exact and overflow budgets including names with spaces',async()=>{
+              assert.deepEqual(call(empty,0,'directory'),{code:0,value:[]})
+              assert.deepEqual(call(files,0,'directory'),{code:0,value:null})
+              const listing=call(files,2,'directory')
+              assert.equal(listing.code,0)
+              assert.deepEqual(listing.value.toSorted((a,b)=>a[1].localeCompare(b[1])),[[0,level],[0,top]])
+              assert.deepEqual(call(files,1,'directory'),{code:0,value:null})
+              const tree=call(files,3,'tree')
+              assert.equal(tree.code,0)
+              const paths:string[]=[]
+              for(const [parent,name] of tree.value) paths.push(parent?paths[parent-1]+'/'+name:name)
+              assert.deepEqual(paths.sort(),[level,level+'/'+nested,top])
+              assert.deepEqual(call(files,2,'tree'),{code:0,value:null})
+              assert.equal(call(files,100001,'tree').code,1)
+              assert.equal(call(join(files,'no such entry'),3,'directory').code,2)
+              assert.equal(call(join(files,top),3,'directory').code,4)
+            })
+            await cases('production Bun shallow and recursive decoding with one global budget',async()=>{
+              assert.deepEqual((await boundedDirectoryNames(files,2)).sort(),[level,top])
+              assert.equal(await boundedDirectoryNames(files,1),null)
+              assert.deepEqual(await boundedDirectoryNames(empty,0),[])
+              const tree=await boundedBunDirectoryTree(files,3,'tree')
+              assert.deepEqual([...tree.get(0).keys()].sort(),[level,top])
+              assert.deepEqual([...tree.get(tree.get(0).get(level)).keys()],[nested])
+              assert.equal(await boundedBunDirectoryTree(files,2,'tree'),null)
+              await assert.rejects(boundedDirectoryNames(join(files,'missing'),2),{code:'ENOENT'})
+            })
+
+            const accts = ['Account A','Account B'].map(name=>join(home,name))
+            const ids = ['session-alpha','session-beta']
+            const workdirs=accts.map(a=>join(a,'work tree'))
+            const dirs = accts.map((a,i)=>join(a,'logs','session','unified',ids[i]))
+            const generation='0000000000000001'
+            const projections=dirs.map(d=>join(d,'generations',generation,'projection-state.json'))
+            const extra='notes with spaces.txt'
+            const writeProjection=async(i:number,tokens:number)=>{
+              const session={id:ids[i],createdAt:1700000000000,updatedAt:1700000010000,
+                tokenUsage:{inputTokens:tokens,outputTokens:4,cachedInputTokens:1}}
+              await writeFile(projections[i],JSON.stringify({session_id:ids[i],session_api:{agent_config:{workdir:workdirs[i],completion:{model:'synthetic-model-'+i}},turn_outcomes:{only:true}},snapshot:{session}}))
+            }
+            for(const [i,d] of dirs.entries()){
+              await mkdir(join(d,'generations',generation),{recursive:true})
+              await mkdir(workdirs[i])
+              await writeFile(join(d,'CURRENT'),JSON.stringify({store_format:'mistral.vibe.unified-session-store/v1',session_id:ids[i],generation}))
+              await writeFile(join(d,extra),'Synthetic only.')
+              await writeProjection(i,12+10*i)
+            }
+            await cases('production usage cold, warm and modified selected projection for two synthetic accounts',async()=>{
+              const scan=async(expected:number[])=>{
+                const {readings}=await readVibeSessionReadings(accts,undefined,cache)
+                assert.deepEqual([...readings.keys()].sort(),ids)
+                for (const [i,id] of ids.entries()) {
+                  const {event,turns}=readings.get(id)
+                  assert.deepEqual([event.sessionId,event.totalTokens,event.cwd,event.model,turns],[id,expected[i],workdirs[i],'synthetic-model-'+i,1])
+                }
+                summary('usage totals '+JSON.stringify(expected))
+              }
+              await scan([16,26]); await scan([16,26]); await writeProjection(0,123); await scan([127,26])
+            })
+            await cases('production History revision, snapshot copy and stored identity',async()=>{
+              const revision=await vibeStoreRevision(dirs[0])
+              assert.match(revision?.revision ?? '',/^[a-f0-9]{64}$/)
+              const scratch=join(root,'reader private home')
+              await copyVibeHistoryStore(dirs[0],scratch,ids[0],AbortSignal.timeout(20000))
+              const copy=join(scratch,'logs','session','unified',ids[0])
+              assert.equal(await readFile(join(copy,extra),'utf8'),'Synthetic only.')
+              const identity=await readVibeStoredIdentity(join(copy,'CURRENT'))
+              assert.deepEqual([identity.sessionId,identity.cwd],[ids[0],workdirs[0]])
+              await writeFile(join(dirs[0],extra),'Synthetic only, changed.')
+              assert.notEqual((await vibeStoreRevision(dirs[0]))?.revision,revision.revision)
+              assert.equal(await readFile(join(copy,extra),'utf8'),'Synthetic only.')
+            })
+            if(process.env.ORCA_VERIFY_WSL_UNC) {
+              const guest=process.env.ORCA_VERIFY_WSL_UNC
+              assert.match(guest,/^\\\\wsl\.localhost\\Ubuntu[^\\]*\\tmp\\orca-bounded-[a-zA-Z0-9]+$/i)
+              await cases('real WSL UNC production filesystem child operation exact and overflow',async()=>{
+                const operations=new WslTranscriptFsProcessOperations()
+                const exact=await operations.execute({id:1,operation:'bounded-directory-names',path:guest,limit:2})
+                assert.deepEqual(exact.sort(),['guest file a','guest file b'])
+                assert.equal(await operations.execute({id:2,operation:'bounded-directory-names',path:guest,limit:1}),null)
+              })
+            }
+          } finally {
+            process.chdir(repo)
+            await rm(root,{force:true,recursive:true})
+          }
+          '@ | Set-Content -LiteralPath $fixture -Encoding utf8NoBOM
+          bun $fixture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Check for a usable real Ubuntu WSL guest
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
+          if (!$wsl) { Write-Host 'WSL UNAVAILABLE wsl.exe is absent'; exit 0 }
+          $out = @(& $wsl.Source --list --quiet 2>&1)
+          $result = $LASTEXITCODE
+          $distros = @($out | ForEach-Object { ("$_" -replace "`0",'').Trim().TrimStart([char]0xfeff) } | Where-Object { $_ -match '^Ubuntu(?:[-.][A-Za-z0-9._-]+)?$' })
+          if ($result -ne 0 -or !$distros) {
+            Write-Host "WSL UNAVAILABLE distribution listing exit $result; no installed Ubuntu guest."
+            exit 0
+          }
+          $distro = $distros[0]
+          $tmp = (& $wsl.Source --distribution $distro --exec /usr/bin/mktemp --directory /tmp/orca-bounded-XXXXXXXX)
+          $result = $LASTEXITCODE
+          $tmp = ("$tmp" -replace "`0",'').Trim()
+          if ($result -ne 0 -or $tmp -notmatch '^/tmp/orca-bounded-[a-zA-Z0-9]+$') {
+            Write-Host "WSL UNAVAILABLE $distro could not start a disposable directory; exit $result."
+            exit 0
+          }
+          try {
+            & $wsl.Source --distribution $distro --exec /usr/bin/uname -srvmo
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            & $wsl.Source --distribution $distro --exec /usr/bin/cat /etc/os-release
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            & $wsl.Source --distribution $distro --exec /usr/bin/touch "$tmp/guest file a" "$tmp/guest file b"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $env:ORCA_VERIFY_WSL_UNC = '\\wsl.localhost\' + $distro + $tmp.Replace('/','\')
+            bun (Join-Path $env:RUNNER_TEMP 'native reader fixture.ts')
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Write-Host "WSL PASS $distro real guest files through Windows UNC"
+          } finally {
+            & $wsl.Source --distribution $distro --exec /usr/bin/rm -f -- "$tmp/guest file a" "$tmp/guest file b"
+            & $wsl.Source --distribution $distro --exec /usr/bin/rmdir -- $tmp
+          }
