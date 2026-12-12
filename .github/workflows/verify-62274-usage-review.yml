@@ -1,0 +1,380 @@
+name: Windows 11 usage review validation
+on:
+  push:
+    branches: [verify-62274-usage-acl-1e01004e28]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      PRODUCT_SHA: 1e01004e287189a5687f3a5e84853cccf47c5ec9
+      PRODUCT_TREE: 7d6c75cb54a122ad0a9a968209de690433fe0e5a
+    steps:
+      - name: Confirm native Windows edition and NTFS volume
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem
+          $volume = Get-Volume -DriveLetter $env:SystemDrive[0]
+          $os | Select-Object Caption, Version, BuildNumber, OSArchitecture, ProductType | Format-List
+          $volume | Select-Object DriveLetter, FileSystemType | Format-List
+          if ($os.ProductType -ne 1 -or ([int]$os.BuildNumber) -lt 22000 -or $os.Caption -notmatch 'Windows 11') { throw 'Windows 11 client required' }
+          if ($volume.FileSystemType -ne 'NTFS') { throw 'NTFS required' }
+          $root = Join-Path ([IO.Path]::GetPathRoot($env:SystemRoot)) ("OrcaLedgerValidation-" + $env:GITHUB_RUN_ID)
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          icacls $root /grant '*S-1-5-11:(OI)(CI)(RX)' | Out-Null
+          if ($LASTEXITCODE) { throw 'Failed to prepare disposable positive-control root' }
+          "LEDGER_FIXTURE=$root" >> $env:GITHUB_ENV
+          "VIBE_HOME=$(Join-Path $root 'system-fixture')" >> $env:GITHUB_ENV
+          "VIBE_TEST_DISABLE_KEYRING=1" >> $env:GITHUB_ENV
+          "VIBE_TOKEN_STORE=file" >> $env:GITHUB_ENV
+          "Windows: $($os.Caption), build $($os.BuildNumber), $($os.OSArchitecture), volume $($volume.FileSystemType)." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the only validation diff and switch to the exact product tree
+        shell: pwsh
+        run: |
+          $parent = git rev-parse 'HEAD^'
+          if ($parent -ne $env:PRODUCT_SHA) { throw 'Unexpected product parent' }
+          $paths = @(git diff --name-status $parent HEAD)
+          $paths | Write-Output
+          if ($paths.Count -ne 1 -or $paths[0] -ne "A`t.github/workflows/verify-62274-usage-review.yml") { throw 'Validation ref must add only the workflow' }
+          git checkout --detach $env:PRODUCT_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $sha = git rev-parse HEAD
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($sha -ne $env:PRODUCT_SHA -or $tree -ne $env:PRODUCT_TREE) { throw 'Product identity mismatch' }
+          "Product commit $sha, tree $tree, validation commit $env:GITHUB_SHA."
+          "Product commit $sha, tree $tree, validation commit $env:GITHUB_SHA. The validation commit adds just this workflow." >> $env:GITHUB_STEP_SUMMARY
+      - uses: ./.github/actions/install-node-dependencies
+        id: dependencies
+        with:
+          native-runtime: node
+          cache-pnpm-store: 'false'
+          persist-native-cache: 'false'
+      - name: Compile exact production worker
+        shell: pwsh
+        run: |
+          @'
+          const path=require('node:path'),esbuild=require(path.resolve('node_modules/esbuild'));
+          const common={format:'cjs',platform:'node',bundle:true,packages:'external'};
+          (async()=>{
+            await esbuild.build({...common,entryPoints:['src/main/usage/scan-worker/usage-scan-worker-entry.ts'],outfile:'out/main/usage-observed.cjs'});
+            const src=[
+              ['getUsageWorktreeFingerprint','./src/main/usage/worktree-attribution/usage-worktree-refs'],
+              ['vibeLedgerPath,openVibeLedger','./src/main/mistral-vibe-analytics/ledger-database'],
+              ['vibeUsageHash,vibeLiveUsageRoot','./src/main/mistral-vibe-analytics/live-usage-index'],
+              ['readUsageSourceCache','./src/main/usage/cache/usage-source-cache-file']
+            ].map(([names,f])=>'export {'+names+'} from '+JSON.stringify(f)+';').join('\n');
+            await esbuild.build({...common,stdin:{contents:src,resolveDir:process.cwd(),loader:'ts'},outfile:'out/main/usage-native-fixture-api.cjs'});
+          })().catch(err=>{console.error(err);process.exitCode=1});
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'build.cjs') -Encoding utf8NoBOM
+          node config/scripts/workspace-package-build/build-workspace-packages.mjs
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          node "$env:RUNNER_TEMP/build.cjs"
+      - name: Prepare temporary NTFS access controls
+        shell: pwsh
+        run: |
+          @'
+          param([string]$Target,[string]$Mode,[string]$Signal)
+          $ErrorActionPreference='Stop'
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.IO;
+          using System.Security.AccessControl;
+          using System.Security.Principal;
+          using System.Runtime.InteropServices;
+          using Microsoft.Win32.SafeHandles;
+          using System.ComponentModel;
+          public static class FixtureAcl {
+            [DllImport("kernel32",CharSet=CharSet.Unicode,SetLastError=true)]
+            static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
+            [DllImport("advapi32",SetLastError=true)]
+            static extern bool GetKernelObjectSecurity(SafeFileHandle h,uint flags,byte[] buf,uint size,out uint needed);
+            [DllImport("advapi32",SetLastError=true)]
+            static extern bool SetKernelObjectSecurity(SafeFileHandle h,uint flags,byte[] buf);
+            static void Require(bool ok){if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+            public static void Hold(string path,string mode,string signal){
+              const uint DACL=4, PROTECTED=0x80000000, UNPROTECTED=0x20000000, WD=0x40000, RC=0x20000;
+              using(var handle=CreateFileW(path,WD|RC,7,IntPtr.Zero,3,0x02000000,IntPtr.Zero)){
+                Require(!handle.IsInvalid);
+                uint size;GetKernelObjectSecurity(handle,DACL,null,0,out size);var before=new byte[size];
+                Require(GetKernelObjectSecurity(handle,DACL,before,size,out size));
+                var old=new RawSecurityDescriptor(before,0);
+                var sid=WindowsIdentity.GetCurrent().User.Value;
+                var deny=mode=="ledger" ? "(D;;WD;;;OW)(D;;WD;;;"+sid+")" : "(D;;0x1;;;"+sid+")";
+                var temp=new RawSecurityDescriptor("D:P"+deny+"(A;;"+(mode=="ledger" ? "0x1b01ff" : "FA")+";;;"+sid+")(A;;FA;;;SY)(A;;FA;;;BA)");
+                var bytes=new byte[temp.BinaryLength];temp.GetBinaryForm(bytes,0);
+                try{
+                  Require(SetKernelObjectSecurity(handle,DACL|PROTECTED,bytes));
+                  using(var probe=CreateFileW(path,mode=="ledger"? WD : 1,7,IntPtr.Zero,3,0x02000000,IntPtr.Zero)){
+                    int error=Marshal.GetLastWin32Error();if(!probe.IsInvalid||error!=5)throw new Exception("Expected Win32 ERROR_ACCESS_DENIED, got "+error);
+                  }
+                  File.WriteAllText(signal+".ready","5");
+                  var stop=DateTime.UtcNow.AddSeconds(70);
+                  while(!File.Exists(signal+".restore")&&DateTime.UtcNow<stop)System.Threading.Thread.Sleep(20);
+                }finally{
+                  var flag=(old.ControlFlags&ControlFlags.DiscretionaryAclProtected)!=0?PROTECTED:UNPROTECTED;
+                  Require(SetKernelObjectSecurity(handle,DACL|flag,before));
+                }
+              }
+              File.WriteAllText(signal+".done","restored");
+            }
+          }
+          "@
+          [FixtureAcl]::Hold($Target,$Mode,$Signal)
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'acl.ps1') -Encoding utf8NoBOM
+          @'
+          const fs=require('node:fs'),fsp=require('node:fs/promises'),p=require('node:path');
+          const {workerData,parentPort}=require('node:worker_threads');
+          let listings={},touched={},gated=null;
+          const check=file=>{const r=p.relative(workerData.profile,p.resolve(String(file)));if(r==='..'||r.startsWith('..'+p.sep)||p.isAbsolute(r))throw Error('Enumeration outside synthetic profile: '+file)};
+          for(const obj of [fs,fsp])for(const name of ['readdir','readdirSync','opendir','opendirSync']){
+            const original=obj[name];if(!original)continue;
+            obj[name]=function(file,...args){
+              check(file);file=String(file);listings[file]=(listings[file]||0)+1;
+              const answer=original.call(this,file,...args);
+              if(obj===fsp&&name==='readdir'&&workerData.barrier&&file===workerData.barrier.dir){
+                return answer.catch(async error=>{
+                  if(!gated&&['EPERM','EACCES'].includes(error.code)&&fs.existsSync(workerData.barrier.signal+'.ready')){
+                    gated=error.code;fs.writeFileSync(workerData.barrier.signal+'.restore','1');
+                    for(let n=0;!fs.existsSync(workerData.barrier.signal+'.done');n++){if(n>800)throw Error('Restore timed out');await new Promise(r=>setTimeout(r,25))}
+                  }
+                  throw error;
+                });
+              }
+              return answer;
+            };
+          }
+          const stat=fsp.stat;fsp.stat=function(file,...args){if(workerData.barrier&&String(file)===workerData.barrier.dir)touched[file]=(touched[file]||0)+1;return stat.call(this,file,...args)};
+          const send=parentPort.postMessage.bind(parentPort);
+          parentPort.postMessage=r=>send('ok' in r?{...r,listings,touched,gated}:r);
+          parentPort.on('message',()=>{listings={};touched={};gated=null});
+          require(workerData.bundle);
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'worker-observer.cjs') -Encoding utf8NoBOM
+      - name: Exercise production usage worker on NTFS
+        shell: pwsh
+        run: |
+          @'
+          const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'),assert=require('node:assert/strict');
+          const {Worker}=require('node:worker_threads');
+          const api=require(path.resolve('out/main/usage-native-fixture-api.cjs'));
+          const root=fs.mkdtempSync(path.join(process.env.LEDGER_FIXTURE,'usage-validation-'));
+          const workers=new Set(),probes=new Set();let fail=0;
+          const json=(f,v)=>fs.writeFileSync(f,JSON.stringify(v)),mkdir=(...p)=>{const dir=path.join(...p);fs.mkdirSync(dir,{recursive:true});return dir};
+          const read=f=>JSON.parse(fs.readFileSync(f,'utf8'));
+          const ref=(p,id)=>({path:p,repoId:'repo',worktreeId:id,displayName:id});
+          const fingerprint=refs=>api.getUsageWorktreeFingerprint(new Map([['repo',refs]]));
+          const wait=ms=>new Promise(r=>setTimeout(r,ms));
+          async function run(name,fn){try{await fn();console.log('PASS',name)}catch(e){fail++;console.error('FAIL',name,e.stack)}}
+          function client(profile,barrier){
+            for(const key of ['HOME','USERPROFILE','APPDATA','LOCALAPPDATA','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME','ORCA_USER_DATA_PATH','ORCA_DEV_USER_DATA_PATH','ORCA_USER_DATA_DIR','CLAUDE_CONFIG_DIR','CODEX_HOME','VIBE_HOME','GROK_HOME'])process.env[key]=profile;
+            for(const key of Object.keys(process.env))if(/API_KEY|AUTH_TOKEN|ORCA_DATA_ACCOUNT/.test(key))delete process.env[key];
+            const worker=new Worker(path.join(__dirname,'worker-observer.cjs'),{workerData:{profile,barrier,bundle:path.resolve('out/main/usage-observed.cjs')},env:{...process.env,ORCA_BACKGROUND_LAUNCH:'1',TZ:'UTC'}});
+            workers.add(worker);let id=0;const pending=new Map();
+            worker.on('message',r=>{if('ok' in r){pending.get(r.id)?.(r);pending.delete(r.id)}});
+            worker.on('error',error=>{for(const resolve of pending.values())resolve({ok:false,error:String(error)})});
+            return {close:()=>worker.terminate(),ask:async body=>{
+              const key=++id;let timeout;const r=await new Promise((resolve,reject)=>{pending.set(key,resolve);timeout=setTimeout(()=>reject(Error('worker request timeout')),50000);worker.postMessage({...body,id:key})}).finally(()=>clearTimeout(timeout));
+              assert.equal(r.ok,true,r.error);return r
+            }};
+          }
+          function scan(c,profile,provider,homes,worktrees=[],cache='sources.json'){
+            return c.ask({operation:'scan',providerId:provider,homes,worktrees,sourceCache:{path:path.join(profile,cache),schemaVersion:7,worktreeFingerprint:fingerprint(worktrees)}})
+          }
+          function emitUnified(dir,cwd,id,count,cache=0){
+            const gen='0000000000000001',store=mkdir(dir,'unified',id),leaf=mkdir(store,'generations',gen);
+            json(path.join(store,'CURRENT'),{store_format:'mistral.vibe.unified-session-store/v1',session_id:id,generation:gen});
+            json(path.join(leaf,'projection-state.json'),{session_id:id,session_api:{agent_config:{workdir:cwd,completion:{model:'m'}},turn_outcomes:{one:{},two:{}}},snapshot:{session:{id,createdAt:Date.UTC(2026,0,2),updatedAt:Date.UTC(2026,0,2,1),tokenUsage:{inputTokens:count,cachedInputTokens:cache,outputTokens:0}}}});
+          }
+          async function stores(variant){
+            const p=mkdir(root,variant),home=mkdir(p,'account'),a=mkdir(p,'workspace A'),b=mkdir(p,'workspace B');
+            const relative=variant==='relative',store=relative?path.join(b,'sessions'):variant==='absolute'?path.join(p,'absolute sessions'):path.join(home,'logs','session');
+            const all=[ref(a,'A'),ref(b,'B')],refs=Array.from({length:20},(_,i)=>all[i%2]);
+            const config=variant==='default'?'':'[session_logging]\nsave_dir='+JSON.stringify(relative?'sessions':store)+'\n';
+            fs.writeFileSync(path.join(home,'config.toml'),config+'[models.m]\ninput_price=2\ncached_input_price=1\noutput_price=4\n');
+            emitUnified(store,b,'native',relative?30:12,relative?10:0);
+            if(relative){
+              mkdir(a,'sessions','unified');const legacy=mkdir(a,'sessions','session_20260102_003000_11111111');
+              json(path.join(legacy,'meta.json'),{session_id:'11111111-1111-4111-8111-111111111111',start_time:'2026-01-02T00:30:00Z',end_time:'2026-01-02T00:31:00Z',environment:{working_directory:a},config:{active_model:'m'},stats:{session_prompt_tokens:20,session_cached_tokens:5,session_completion_tokens:0}});
+            }
+            const c=client(p);try{
+              const cold=await scan(c,p,'mistral-vibe',[home],refs),warm=await scan(c,p,'mistral-vibe',[home],refs);
+              const rows=cold.value.sessions.map(r=>[r.totalTokens,r.totalCachedInputTokens,r.primaryWorktreeId,r.eventCount]).sort();
+              console.log('EVIDENCE stores',variant,JSON.stringify(rows));
+              assert.deepEqual(warm.value.sessions,cold.value.sessions);assert.deepEqual(warm.value.dailyAggregates,cold.value.dailyAggregates);
+              for(const dir of relative?[path.join(a,'sessions'),store]:[store]){
+                for(const r of [cold,warm]){assert.equal(r.listings[dir],1,dir);assert.equal(r.listings[path.join(dir,'unified')],1,dir+' unified')}
+              }
+              if(relative){
+                assert.deepEqual(rows.map(v=>v.slice(0,3)),[[20,5,'A'],[30,10,'B']]);assert.equal(rows[1][3],2);
+                assert(Math.abs(cold.value.sessions.reduce((n,r)=>n+r.estimatedCostUsd,0)-0.000085)<1e-12);
+                const removed=await scan(c,p,'mistral-vibe',[home],[all[1]]);assert.deepEqual(removed.value.sessions.map(s=>s.totalTokens),[30]);
+              }else assert.deepEqual(rows,[[12,0,'B',2]]);
+              console.log('EVIDENCE listings',variant,'each configured root and unified child once cold and once warm; duplicate refs=20');
+            }finally{await c.close()}
+          }
+          const totals=r=>Object.fromEntries(r.value.sessions.map(s=>[s.sessionId,s.totalTokens]));
+          const put=(home,id,tokens)=>{
+            const d=mkdir(api.vibeLiveUsageRoot(home)),f=path.join(d,api.vibeUsageHash(id)+'.json');
+            json(f+'.tmp',{sessionId:id,turnId:'one',eventKey:id,timestamp:'2026-02-01T10:00:00Z',cwd:home,model:'test',inputTokens:tokens,cachedInputTokens:0,outputTokens:0,reasoningOutputTokens:0,totalTokens:tokens});
+            fs.renameSync(f+'.tmp',f)
+          };
+          async function denial(file,mode,signal){
+            if(process.platform!=='win32')throw Error('NTFS required');
+            assert(!path.relative(root,file).startsWith('..'));
+            const child=cp.spawn('pwsh.exe',['-NoProfile','-NonInteractive','-File',path.join(__dirname,'acl.ps1'),'-Target',file,'-Mode',mode,'-Signal',signal],{windowsHide:true,stdio:['ignore','pipe','pipe']});
+            let diag='';child.stderr.on('data',d=>diag+=d);child.stdout.on('data',d=>diag+=d);
+            const closed=new Promise((res,rej)=>{child.on('exit',code=>res(code));child.on('error',rej)});
+            const stop=async()=>{fs.writeFileSync(signal+'.restore','1');const code=await closed;assert.equal(code,0,diag);assert(fs.existsSync(signal+'.done'))};probes.add(stop);
+            for(let n=0;!fs.existsSync(signal+'.ready');n++){if(child.exitCode!==null||n>500)throw Error('ACL control failed: '+diag);await wait(40)}
+            assert.equal(fs.readFileSync(signal+'.ready','utf8'),'5');
+            return stop;
+          }
+          async function mirror(){
+            const p=mkdir(root,'mirror'),a=mkdir(p,'managed-data-accounts','mistral-vibe','11111111-1111-4111-8111-111111111111','data'),b=mkdir(p,'healthy');
+            put(a,'old',3);put(b,'healthy',2);
+            const c=client(p),get=(homes=[a,b])=>scan(c,p,'mistral-vibe',homes);
+            try{
+              assert.deepEqual(totals(await get()),{old:3,healthy:2});put(b,'healthy',5);
+              const file=api.vibeLedgerPath(p,a);const restore=await denial(file,'ledger',path.join(p,'acl-control'));
+              try{
+                await assert.rejects(api.openVibeLedger(p,a,false),/Could not restrict the Vibe ledger database/);
+                console.log('EVIDENCE independent Win32 access denied and production openVibeLedger reported ACL apply failure');
+                const partial=await get();console.log('EVIDENCE mirror denied',JSON.stringify(totals(partial)),partial.value.scanWarning);
+                assert.deepEqual(totals(partial),{old:3,healthy:5});assert(partial.value.scanWarning.includes(a));assert(partial.value.scanWarning.includes('temporarily inaccessible'));assert(!partial.value.scanWarning.includes(b));
+                const removed=await get([b]);assert.deepEqual(totals(removed),{healthy:5});
+              }finally{await restore()}
+              put(a,'old',7);const repaired=await get();assert.deepEqual(totals(repaired),{old:7,healthy:5});assert.equal(repaired.value.scanWarning,null);
+              console.log('EVIDENCE mirror repaired',JSON.stringify(totals(repaired)),'warning=null; removed owner excluded');
+            }finally{await c.close()}
+          }
+          async function restart(){
+            const p=mkdir(root,'restart'),a=mkdir(p,'account-a'),b=mkdir(p,'account-b');put(a,'old',2);put(b,'broken',3);
+            const dir=api.vibeLiveUsageRoot(a),signal=path.join(p,'single-enumeration-deny'),c=client(p,{dir,signal});
+            try{
+              const first=await scan(c,p,'mistral-vibe',[a,b]);assert.deepEqual(totals(first),{old:2,broken:3});
+              const cache=path.join(p,'sources.json');const saved=read(cache);saved.sources=saved.sources.filter(x=>x.id==='old');assert.equal(saved.sources.length,1);json(cache,saved);
+              const db=await api.openVibeLedger(p,b,false),page=Number(db.prepare("SELECT rootpage FROM sqlite_master WHERE name='legacy'").get().rootpage),size=Number(db.pragma('page_size',{simple:true}));db.close();
+              const ledger=api.vibeLedgerPath(p,b),original=fs.readFileSync(ledger),damaged=Buffer.from(original);damaged[(page-1)*size]=0xff;fs.writeFileSync(ledger,damaged);
+              put(a,'old',5);
+              const restore=await denial(dir,'list',signal);
+              try{
+                assert.throws(()=>fs.readdirSync(dir),e=>['EPERM','EACCES'].includes(e.code));
+                const r=await scan(c,p,'mistral-vibe',[a,b]);console.log('EVIDENCE single request',r.gated,JSON.stringify(totals(r)),r.value.scanWarning,'directory stats='+r.touched[dir]);
+                assert(['EACCES','EPERM'].includes(r.gated));assert(r.touched[dir]>=2);assert.deepEqual(totals(r),{old:5});assert(r.value.scanWarning.includes(b));assert(r.value.scanWarning.includes('corrupt'));assert(!r.value.scanWarning.includes(a));
+              }finally{await restore();fs.writeFileSync(ledger,original)}
+              const repair=await scan(c,p,'mistral-vibe',[a,b]);assert.deepEqual(totals(repair),{old:5,broken:3});assert.equal(repair.value.scanWarning,null);
+              console.log('EVIDENCE second repaired mirror and no remaining warning');
+            }finally{await c.close()}
+          }
+          async function junction(){
+            const p=mkdir(root,'junction'),old=mkdir(p,'old target'),next=mkdir(p,'new target'),other=mkdir(p,'other'),link=path.join(p,'registered junction');
+            const mkLink=target=>fs.symlinkSync(target,link,process.platform==='win32'?'junction':'dir');mkLink(old);
+            const logs=mkdir(p,'.codex','sessions'),source=path.join(logs,'session.jsonl'),timestamp='2026-01-02T00:30:00.000Z';
+            fs.writeFileSync(source,[
+              {type:'session_meta',timestamp,payload:{id:'s',cwd:old}},
+              {type:'turn_context',timestamp,payload:{turn_id:'t',cwd:old,model:'gpt-5'}},
+              {type:'event_msg',timestamp,payload:{type:'token_count',info:{total_token_usage:{input_tokens:100,cached_input_tokens:20,output_tokens:10,reasoning_output_tokens:0,total_tokens:110}}}}
+            ].map(x=>JSON.stringify(x)).join('\n')+'\n');
+            const stamp=fs.statSync(source,{bigint:true}).mtimeNs;const refs=[ref(link,'child')],extra=ref(other,'other');
+            const file=path.join(p,'sources.json');let c=client(p);
+            const get=(refs,file='sources.json')=>scan(c,p,'codex',[],refs,file);
+            const summary=r=>{assert.equal(r.value.sessions.length,1);const s=r.value.sessions[0];assert.equal(s.totalTokens,110);assert.equal(s.totalCachedInputTokens,20);return s.primaryWorktreeId};
+            try{
+              assert.equal(summary(await get([])),null);
+              const pre=read(file),keys=pre.sources[0].ownedEventKeys;assert(keys.length>0);
+              delete pre.attributionVersion;pre.worktreeFingerprint=fingerprint(refs);json(file,pre);
+              await c.close();c=client(p);
+              assert.equal(summary(await get(refs)),'child');const fixed=read(file);assert.deepEqual(fixed.sources[0].ownedEventKeys,keys);
+              assert.equal(summary(await get(refs)),'child');console.log('EVIDENCE old persisted sidecar migrated across worker restart: 110 tokens, 20 cached, ownership keys preserved');
+              fs.unlinkSync(link);mkLink(next);assert.equal(fs.realpathSync.native(link).toLowerCase(),fs.realpathSync.native(next).toLowerCase());
+              await c.close();c=client(p);
+              const before=summary(await get(refs)),cold=summary(await get(refs,'cold-retarget.json'));
+              console.log('EVIDENCE junction retarget, unchanged catalog: persisted='+before+' independent cold='+cold);assert.equal(cold,null);
+              const changed=summary(await get([...refs,extra]));assert.equal(changed,cold);assert.equal(summary(await get([...refs,extra])),cold);
+              assert.deepEqual(read(file).sources[0].ownedEventKeys,keys);
+              fs.unlinkSync(link);mkLink(old);
+              const returned=summary(await get(refs));assert.equal(returned,'child');assert.equal(fs.statSync(source,{bigint:true}).mtimeNs,stamp);
+              console.log('EVIDENCE junction catalog refresh after retarget: unscoped; restored original target and changed catalog: child; unchanged transcript and ownership');
+              await run('target-only junction change agrees with independent cold scan',()=>assert.equal(before,cold,'a persisted scan retained the former physical target until the workspace catalog fingerprint changed'));
+            }finally{await c.close()}
+          }
+          (async()=>{
+            for(const name of ['relative','absolute','default'])await run('stores '+name,()=>stores(name));
+            await run('persisted junction migration and catalog retarget',junction);
+            if(process.platform==='win32'){await run('native mirror ACL isolation and repair',mirror);await run('native one-attempt ACL denial, SQLite restart and warning reset',restart)}
+            else console.log('SKIP native ACL cases on local smoke OS');
+          })().finally(async()=>{
+            for(const stop of probes)try{await stop()}catch(e){console.error('ACL restoration failed',e.message);fail++}
+            for(const w of workers)await w.terminate();
+            fs.rmSync(root,{recursive:true,force:true});if(fail)process.exitCode=1;console.log('EVIDENCE total failed cases='+fail);
+          });
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'matrix.cjs') -Encoding utf8NoBOM
+          node "$env:RUNNER_TEMP/matrix.cjs"
+      - name: Run selected unmodified candidate regression files
+        if: always() && steps.dependencies.outcome == 'success'
+        shell: pwsh
+        run: |
+          pnpm exec vitest run --config config/vitest.config.ts src/main/mistral-vibe-analytics/relative-session-stores.test.ts src/main/usage/worktree-attribution/usage-alias-cache-migration.test.ts --reporter=verbose --maxWorkers=2
+      - uses: actions/setup-go@v6
+        if: always() && steps.dependencies.outcome == 'success'
+        with:
+          go-version: '1.25'
+          cache: false
+      - name: Run native-reader catalog cases with a local synthetic protocol fixture
+        if: always() && steps.dependencies.outcome == 'success'
+        shell: pwsh
+        run: |
+          @'
+          package main
+
+          import (
+            "os"
+            "os/exec"
+            "path/filepath"
+            "strings"
+          )
+
+          func main() {
+            executable, err := os.Executable()
+            if err != nil { panic(err) }
+            base := filepath.Dir(executable)
+            binary, err := os.ReadFile(filepath.Join(base,"fixture-node.txt"))
+            if err != nil { panic(err) }
+            argv := append([]string{filepath.Join(base,"reader.cjs")},os.Args[1:]...)
+            child := exec.Command(strings.TrimSpace(string(binary)),argv...)
+            child.Stdin,child.Stdout,child.Stderr=os.Stdin,os.Stdout,os.Stderr
+            if e:=child.Run();e!=nil {
+              if ex,ok:=e.(*exec.ExitError);ok{os.Exit(ex.ExitCode())}
+              panic(e)
+            }
+          }
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'reader.go') -Encoding utf8NoBOM
+          @'
+          const fs=require('node:fs'),path=require('node:path');
+          const src='src/main/mistral-vibe-analytics/native-reading-recovery.test.ts';
+          const input=fs.readFileSync(src,'utf8');
+          if((input.match(/it\.skipIf\(process\.platform === 'win32'\)/g)||[]).length!==2)throw Error('unexpected platform guards');
+          const anchor='  await installVibeHistoryFixture(root)';if(input.split(anchor).length!==2)throw Error('unexpected reader setup');
+          const extra=[
+            anchor,
+            "  await writeFile(join(root,'vibe-app-server.exe'),await readFile(join(process.env.LEDGER_FIXTURE!,'usage-reader.exe')))",
+            "  await writeFile(join(root,'fixture-node.txt'),process.execPath)",
+            "  vi.stubEnv('UV_TOOL_BIN_DIR',root)"
+          ].join('\n');
+          fs.writeFileSync(src.replace('.test.ts','.native-fixture.test.ts'),input.replace(anchor,extra).replaceAll("it.skipIf(process.platform === 'win32')",'it'));
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'port-reader.cjs') -Encoding utf8NoBOM
+          $env:GO111MODULE='off'
+          $env:GOWORK='off'
+          $env:GOTOOLCHAIN='local'
+          go build -trimpath -o (Join-Path $env:LEDGER_FIXTURE 'usage-reader.exe') (Join-Path $env:RUNNER_TEMP 'reader.go')
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          node "$env:RUNNER_TEMP/port-reader.cjs"
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          pnpm exec vitest run --config config/vitest.config.ts src/main/mistral-vibe-analytics/native-reading-recovery.native-fixture.test.ts --reporter=verbose --maxWorkers=2
