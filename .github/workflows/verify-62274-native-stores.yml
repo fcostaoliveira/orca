@@ -1,0 +1,268 @@
+name: Windows 11 Vibe reading recovery by source and owner
+on:
+  push:
+    branches: [verify-62274-native-stores-6baab6ff57]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Windows 11 ARM64 NTFS - ${{ matrix.role }}
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - role: candidate
+            product: 6baab6ff57843c2a06d209e3314e422607b0033f
+            tree: 0e8bfdc3183b405dfd60f0e524cfc66b13077d7d
+          - role: baseline
+            product: 9f07f59f50ac75f5bdd2824ed4dafcd3f767e14e
+            tree: 66a0ea8dfa8fa4f34a2125560ce2f440f29b32fe
+    env:
+      CASE_ROLE: ${{ matrix.role }}
+      PRODUCT_SHA: ${{ matrix.product }}
+      PRODUCT_TREE: ${{ matrix.tree }}
+      ORCA_BACKGROUND_LAUNCH: '1'
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Pin product and identify the scan token and NTFS volume
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $integrated='6baab6ff57843c2a06d209e3314e422607b0033f'
+          if ((git rev-parse 'HEAD^') -ne $integrated) {throw 'Expected integrated parent'}
+          $diff=@(git diff --name-status $integrated HEAD)
+          if ($diff.Count -ne 1 -or $diff[0] -ne "A`t.github/workflows/verify-62274-native-stores.yml") {throw 'Workflow overlay must add only this file'}
+          git checkout --detach $env:PRODUCT_SHA
+          if ($LASTEXITCODE -or (git rev-parse HEAD) -ne $env:PRODUCT_SHA -or (git rev-parse 'HEAD^{tree}') -ne $env:PRODUCT_TREE -or (git status --porcelain)) {throw 'Incorrect product worktree'}
+          Write-Host "EVIDENCE pinned product $env:PRODUCT_SHA tree $env:PRODUCT_TREE overlay $env:GITHUB_SHA"
+          $os=Get-CimInstance Win32_OperatingSystem
+          $volume=Get-Volume -DriveLetter ([IO.Path]::GetPathRoot($env:RUNNER_TEMP)[0])
+          if ($os.ProductType -ne 1 -or $os.Caption -notmatch 'Windows 11' -or $env:RUNNER_ARCH -ne 'ARM64' -or $volume.FileSystem -ne 'NTFS') {throw 'Windows 11 ARM64 NTFS required'}
+          $id=[Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal=[Security.Principal.WindowsPrincipal]::new($id)
+          $admin=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Host "EVIDENCE OS $($os.Caption) $($os.Version), build $($os.BuildNumber), $($os.OSArchitecture); volume $($volume.DriveLetter) $($volume.FileSystem)"
+          Write-Host "EVIDENCE ephemeral Windows identity $($id.Name); administrator enabled=$admin; token SID $($id.User.Value)"
+          "ACL_SCAN_SID=$($id.User.Value)" >> $env:GITHUB_ENV
+          $root=Join-Path $env:RUNNER_TEMP ('orca-usage-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          "USAGE_FIXTURE=$root" >> $env:GITHUB_ENV
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: node
+          cache-pnpm-store: 'false'
+          cache-pnpm-verification: 'false'
+          persist-native-cache: 'false'
+      - name: Build the stock production main target
+        shell: pwsh
+        env:
+          ORCA_ELECTRON_VITE_TARGET: main
+        run: |
+          pnpm run build:electron-vite
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          if (-not (Test-Path 'out/main/usage-scan-worker-entry.js')) {throw 'Missing production worker'}
+          Write-Host "EVIDENCE production worker SHA256 $((Get-FileHash out/main/usage-scan-worker-entry.js).Hash) Node $(node -v)"
+      - name: Prepare fixture readers and native ACL controls
+        shell: pwsh
+        run: |
+          @'
+          const {build}=require(require.resolve('esbuild',{paths:[process.cwd()]}));
+          const apis=[
+            ['openVibeLedger','./src/main/mistral-vibe-analytics/ledger-database.ts'],
+            ['vibeUsageHash,vibeLiveUsageRoot','./src/main/mistral-vibe-analytics/live-usage-index.ts'],
+            ['rollupIntegrity','./src/main/mistral-vibe-analytics/ledger-scan-recovery.ts'],
+            ['readUsageSourceCache','./src/main/usage/cache/usage-source-cache-file.ts'],
+            ['loadWindowsSecurity','./src/shared/secure-storage/windows-security-addon.ts']
+          ];
+          build({stdin:{contents:apis.map(([n,p])=>'export {'+n+'} from '+JSON.stringify(p)).join(';'),loader:'ts',resolveDir:process.cwd()},bundle:true,format:'cjs',platform:'node',packages:'external',outfile:'out/main/usage-fixture-api.cjs'}).catch(e=>{console.error(e);process.exitCode=1});
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'usage-fixture-build.cjs') -Encoding utf8NoBOM
+          node (Join-Path $env:RUNNER_TEMP usage-fixture-build.cjs)
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          @'
+          param([ValidateSet("deny","restore")][string]$Mode,[ValidateSet("directory","file")][string]$Kind,[string]$Target)
+          $ErrorActionPreference='Stop'
+          $root=[IO.Path]::GetFullPath($env:USAGE_FIXTURE)
+          $relative=[IO.Path]::GetRelativePath($root,[IO.Path]::GetFullPath($Target))
+          if ($relative -notmatch '^(copy|relative-dir|relative-file|price|metadata)\\' -or $relative -match '^\.\.' -or [IO.Path]::IsPathRooted($relative)) {throw 'Expected disposable fixture target'}
+          $expected=if ($Kind -eq 'directory') {'sessions|session'} else {'meta\.json'}
+          if ([IO.Path]::GetFileName($Target) -notmatch "^($expected)$") {throw 'Unexpected file or directory'}
+          $id=[Security.Principal.WindowsIdentity]::GetCurrent()
+          if ($id.User.Value -ne $env:ACL_SCAN_SID) {throw 'Unexpected identity'}
+          $rights=if ($Kind -eq 'directory') {[Security.AccessControl.FileSystemRights]::ListDirectory} else {[Security.AccessControl.FileSystemRights]::ReadData}
+          $rule=[Security.AccessControl.FileSystemAccessRule]::new($id.User,$rights,[Security.AccessControl.InheritanceFlags]::None,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Deny)
+          $dacl=Get-Acl -LiteralPath $Target
+          if ($Mode -eq 'deny') {$dacl.AddAccessRule($rule)} else {$dacl.RemoveAccessRuleSpecific($rule)}
+          Set-Acl -LiteralPath $Target -AclObject $dacl
+          Write-Host "EVIDENCE ACL $Mode $Kind entry only (no inheritance), $relative"
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'usage-fixture-acl.ps1') -Encoding utf8NoBOM
+          @'
+          const assert = require('node:assert/strict')
+          const fs = require('node:fs/promises')
+          const os = require('node:os')
+          const path = require('node:path')
+          const { execFileSync } = require('node:child_process')
+          const { Worker } = require('node:worker_threads')
+          const { join } = path
+          const api = require(path.resolve('out/main/usage-fixture-api.cjs'))
+          const entry = path.resolve('out/main/usage-scan-worker-entry.js')
+          const fixtureRoot = process.env.USAGE_FIXTURE
+          const candidate = process.env.CASE_ROLE === 'candidate'
+          const evidence = (label,x) => console.log('EVIDENCE '+label+' '+JSON.stringify(x))
+          function client(profile,worktrees=[]) {
+            const cache = {path:join(profile,'source.json'),schemaVersion:2,worktreeFingerprint:null}
+            let seq=0, worker
+            const stop = async()=> { if(worker) {await worker.terminate(); worker=undefined} }
+            function ask(body) {
+              worker ??= new Worker(entry,{workerData:{vibeHistoryOwner:true}})
+              const w=worker, id=++seq
+              return new Promise((resolve,reject)=>{
+                const timer=setTimeout(()=>end(Error('production worker request timed out')),45000)
+                const seen=m=>{if(m.id===id && 'ok' in m) m.ok?end(null,m.value):end(Error(m.error))}
+                const end=(error,result)=>{clearTimeout(timer);w.off('message',seen);w.off('error',end);if(error)reject(error);else resolve(result)}
+                w.on('message',seen);w.once('error',end);w.postMessage({id,providerId:'mistral-vibe',...body})
+              })
+            }
+            return {cache,stop,scan:homes=>ask({operation:'scan',homes,sourceCache:cache,worktrees}),append:(home,events)=>ask({operation:'appendVibeUsage',batch:{home,userData:profile,openedAt:0,heads:[],events}})}
+          }
+          const A='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',B='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+          const base=path.basename, sec=api.loadWindowsSecurity()
+          const key=id=>id.slice(0,8)
+          const reader=(f,kind)=>kind==='file'?fs.readFile(f):fs.readdir(f)
+          const denyScript=join(process.env.RUNNER_TEMP,'usage-fixture-acl.ps1')
+          function acl(mode,kind,target) {execFileSync('pwsh',['-NoProfile','-NonInteractive','-File',denyScript,mode,kind,target],{windowsHide:true,stdio:'inherit'})}
+          async function denied(target,kind,positive,fn) {
+            const match=()=>sec.addon.getDaclAces(target).aces.filter(x=>x.type===1 && x.sid===sec.userSid && (x.mask&1))
+            assert.equal(match().length,0)
+            await reader(target,kind);await fs.access(positive)
+            acl('deny',kind,target)
+            try {
+              assert(match().some(x=>(x.flags&0x13)===0))
+              let error
+              try {await reader(target,kind)}catch(e){error=e.code}
+              assert(['EPERM','EACCES'].includes(error),'expected denied read/list, got '+error)
+              const listed=await fs.readdir(path.dirname(target));assert(listed.includes(base(target)))
+              const other=await fs.stat(positive);await reader(positive,other.isDirectory()?'directory':'file')
+              evidence('positive/negative control',{target:path.relative(fixtureRoot,target),kind,error,parentListed:true,adjacentReadable:path.relative(fixtureRoot,positive)})
+              await fn()
+            } finally {acl('restore',kind,target);assert.equal(match().length,0);await reader(target,kind)}
+          }
+          const store=h=>join(h,'logs','session')
+          const folder=(root,id)=>join(root,'session_20260101_000000_'+key(id))
+          const file=(root,id)=>join(folder(root,id),'meta.json')
+          async function meta(root,id,n,day,cwd){
+           const where=file(root,id);await fs.mkdir(path.dirname(where),{recursive:true})
+           await fs.writeFile(where,JSON.stringify({session_id:id,start_time:'2026-01-01T00:00:00Z',end_time:'2026-01-0'+day+'T01:00:00Z',environment:{working_directory:cwd??null},config:{active_model:'m'},stats:{session_prompt_tokens:n,session_completion_tokens:0,session_cached_tokens:0}}))
+           return where
+          }
+          async function config(h,rate,relative=false){
+           await fs.mkdir(h,{recursive:true})
+           await fs.writeFile(join(h,'config.toml'),(relative?'[session_logging]\nsave_dir="sessions"\n':'')+(rate===null?'':'[models.m]\ninput_price='+rate+'\noutput_price=4\n'))
+          }
+          async function scenario(name,homeNames,workspaceNames,test) {
+           const root=join(fixtureRoot,name),homes=homeNames.map(n=>join(root,n)),workspaces=workspaceNames.map(n=>join(root,n))
+           const userData=join(root,'userData');await fs.mkdir(userData,{recursive:true})
+           for(const d of [...homes,...workspaces])await fs.mkdir(d)
+           const worker=client(userData,workspaces.map(path=>({path,repoId:'repo',displayName:base(path),worktreeId:base(path)})))
+           const ownerByKey=new Map(homes.map(h=>[api.vibeUsageHash(h),base(h)]))
+           const run=async(label,selection=homes)=>{
+             const result=await worker.scan(selection)
+             const persisted=await api.readUsageSourceCache(worker.cache)
+             const record=Object.fromEntries(result.sessions.map(s=>{
+               const row=persisted.find(row=>row.id===s.sessionId);assert(row,'expected persisted row for '+s.sessionId)
+               assert.equal(api.rollupIntegrity(row),row.integrity)
+               const owners=row.readingHomes.map(k=>{assert(ownerByKey.has(k));return ownerByKey.get(k)}).sort().join('+')
+               return [key(s.sessionId),[s.totalTokens,Math.round(s.estimatedCostUsd*1e6),owners,s.primaryWorktreeId??null]]
+             }))
+             const warning=result.scanWarning
+             evidence(name+' '+label,{sessions:record,warning:warning?.replaceAll(root,'<fixture>')??null})
+             return {record,result,warning}
+           }
+           const check=async(label,expected,warn,again=false,selection=homes)=>{
+             const got=await run(label,selection)
+             if(expected)assert.deepEqual(got.record,expected)
+             if(warn===null)assert.equal(got.warning,null)
+             else if(warn)assert(got.warning?.includes(warn),'expected warning for '+warn)
+             if(again){await worker.stop();const replay=await run(label+' after worker restart',selection)
+               assert.deepEqual(replay.result.sessions,got.result.sessions);assert.deepEqual(replay.result.dailyAggregates,got.result.dailyAggregates);assert.equal(replay.warning,got.warning);assert.deepEqual(replay.record,got.record)}
+           }
+           try{await test({homes,workspaces,check,stop:worker.stop});console.log('PASS case '+name)}
+           finally{await worker.stop()}
+          }
+          const ra=(n,cost,owner,wt=null)=>({[key(A)]:[n,cost,owner,wt]})
+          const rb=(n,cost,owner,wt=null)=>({[key(B)]:[n,cost,owner,wt]})
+          async function copies() {await scenario('copy',['A','B'],[],async({homes:[a,b],check})=>{
+           await config(a,2);await config(b,4);await meta(store(a),A,9,2);await meta(store(b),A,4,1)
+           await check('fresh',ra(9,18,'A'),null)
+           await denied(store(a),'directory',file(store(b),A),async()=>{
+             await config(a,9);await check('newer owner denied and repriced',candidate?ra(9,81,'A'):ra(4,16,'B'),a,true)
+             await meta(store(b),A,2,3);await check('newer readable B with two tokens',ra(2,8,'B'),a)
+             if(candidate){await fs.unlink(file(store(b),A));await check('B deleted while A still denied',ra(9,81,'A'),a,true)}
+           })
+           await check('restored',candidate?ra(9,81,'A'):ra(2,8,'B'),null,true)
+          })}
+          async function relative(kind) {await scenario('relative-'+(kind==='file'?'file':'dir'),['H'],['W1','W2'],async({homes:[h],workspaces:[w1,w2],check})=>{
+           await config(h,null,true);const one=join(w1,'sessions'),two=join(w2,'sessions')
+           await meta(one,A,5,2,w1);await meta(two,B,7,2,w2)
+           const first=ra(5,0,'H','W1'),second=rb(7,0,'H','W2')
+           await check('fresh',{...first,...second},null)
+           await fs.rm(folder(one,A),{recursive:true});assert.deepEqual(await fs.readdir(one),[])
+           await denied(kind==='file'?file(two,B):two,kind,one,async()=>{
+             const expected=candidate?second:kind==='directory'?{...first,...second}:null
+             await check('W1 deleted and W2 denied',expected,candidate||kind==='directory'?h:undefined,true)
+           })
+           await check('restored only W2',second,null,true)
+          })}
+          async function pricing(){await scenario('price',['H'],[],async({homes:[h],check})=>{
+           await config(h,2);await meta(store(h),A,5,2)
+           await check('fresh',ra(5,10,'H'),null)
+           await denied(store(h),'directory',join(h,'config.toml'),async()=>{
+             await config(h,9);await check('updated price and denied source',ra(5,candidate?45:10,'H'),h,true)
+           })
+           await check('restored with new price',ra(5,45,'H'),null,true)
+          })}
+          async function metadata(){await scenario('metadata',['H'],[],async({homes:[h],check})=>{
+           const where=await meta(store(h),A,7,2);const sibling=await meta(store(h),B,3,2)
+           const one=ra(7,0,'H'),two=rb(3,0,'H')
+           await check('fresh',{...one,...two},null)
+           await denied(where,'file',sibling,async()=>{
+             await check('meta.json denied',candidate?{...one,...two}:two,candidate?h:null,true)
+           })
+           await check('meta.json restored',{...one,...two},null,true)
+           await fs.unlink(where);assert.deepEqual(await fs.readdir(path.dirname(where)),[])
+           await check('intentional metadata deletion',two,null,true)
+          })}
+          async function main(){
+           assert.equal(process.platform,'win32');assert.equal(process.arch,'arm64');assert.equal(process.env.ORCA_BACKGROUND_LAUNCH,'1')
+           assert.equal(os.homedir(),process.env.USERPROFILE);assert.equal(sec.userSid,process.env.ACL_SCAN_SID,sec.error)
+           for(const [name,fn] of [['copy',copies],['relative-dir',()=>relative('directory')],['relative-file',()=>relative('file')],['price',pricing],['metadata',metadata]]){
+             try{await fn()}catch(err){console.error('FAIL case '+name,err);process.exitCode=1}
+           }
+          }
+          main().catch(e=>{console.error(e);process.exitCode=1})
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'usage-fixture.cjs') -Encoding utf8NoBOM
+      - name: Verify competing native readings, workspace stores, pricing and file-only denial
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=$env:USAGE_FIXTURE
+          $profile=Join-Path $root 'synthetic-home'
+          $dirNames=@('orca','vibe','app-data','local-app-data','temp')
+          New-Item -ItemType Directory -Path $profile -ErrorAction Stop | Out-Null
+          foreach ($d in $dirNames) {New-Item -ItemType Directory -Path (Join-Path $profile $d) -ErrorAction Stop | Out-Null}
+          $env:USERPROFILE=$profile
+          $env:HOME=$profile
+          $env:APPDATA=Join-Path $profile 'app-data'
+          $env:LOCALAPPDATA=Join-Path $profile 'local-app-data'
+          $env:VIBE_HOME=Join-Path $profile 'vibe'
+          $env:ORCA_USER_DATA_PATH=Join-Path $profile 'orca'
+          $env:TEMP=Join-Path $profile 'temp'
+          $env:TMP=$env:TEMP
+          $env:VIBE_TEST_DISABLE_KEYRING='1'
+          node (Join-Path $env:RUNNER_TEMP 'usage-fixture.cjs')
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
