@@ -1,0 +1,275 @@
+name: Windows 11 shell execution of History Copy Resume
+on:
+  push:
+    branches: [verify-62274-copy-4a7b702815]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      PRODUCT_SHA: 4a7b702815fd5c889f6e90de8ebaacf3154c11e1
+      PRODUCT_TREE: dd1f135fe7c52aa98c62c4a0f014a095a9e73640
+    steps:
+      - name: Confirm native Windows edition and NTFS volume
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem
+          $volume = Get-Volume -DriveLetter $env:SystemDrive[0]
+          $os | Select-Object Caption, Version, BuildNumber, OSArchitecture, ProductType | Format-List
+          $volume | Select-Object DriveLetter, FileSystemType | Format-List
+          if ($os.ProductType -ne 1 -or ([int]$os.BuildNumber) -lt 22000 -or $os.Caption -notmatch 'Windows 11') { throw 'Windows 11 client required' }
+          if ($volume.FileSystemType -ne 'NTFS') { throw 'NTFS required' }
+          $root = Join-Path ([IO.Path]::GetPathRoot($env:SystemRoot)) ("OrcaLedgerValidation-" + $env:GITHUB_RUN_ID)
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          icacls $root /grant '*S-1-5-11:(OI)(CI)(RX)' | Out-Null
+          if ($LASTEXITCODE) { throw 'Failed to prepare disposable positive-control root' }
+          "LEDGER_FIXTURE=$root" >> $env:GITHUB_ENV
+          "VIBE_HOME=$(Join-Path $root 'system-fixture')" >> $env:GITHUB_ENV
+          "VIBE_TEST_DISABLE_KEYRING=1" >> $env:GITHUB_ENV
+          "VIBE_TOKEN_STORE=file" >> $env:GITHUB_ENV
+          "Windows: $($os.Caption), build $($os.BuildNumber), $($os.OSArchitecture), volume $($volume.FileSystemType)." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the only validation diff and switch to the exact product tree
+        shell: pwsh
+        run: |
+          $parent = git rev-parse 'HEAD^'
+          if ($parent -ne $env:PRODUCT_SHA) { throw 'Unexpected product parent' }
+          $paths = @(git diff --name-status $parent HEAD)
+          $paths | Write-Output
+          if ($paths.Count -ne 1 -or $paths[0] -ne "A`t.github/workflows/verify-62274-copy-command.yml") { throw 'Validation ref must add only the workflow' }
+          git checkout --detach $env:PRODUCT_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $sha = git rev-parse HEAD
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($sha -ne $env:PRODUCT_SHA -or $tree -ne $env:PRODUCT_TREE) { throw 'Product identity mismatch' }
+          "Product commit $sha, tree $tree, validation commit $env:GITHUB_SHA."
+          "Product commit $sha, tree $tree, validation commit $env:GITHUB_SHA. The validation commit adds just this workflow." >> $env:GITHUB_STEP_SUMMARY
+      - uses: ./.github/actions/install-node-dependencies
+        id: dependencies
+        with:
+          native-runtime: node
+          cache-pnpm-store: 'false'
+          persist-native-cache: 'false'
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+          cache: false
+      - name: Compile disposable native argv recorder and product copy builder
+        shell: pwsh
+        run: |
+          @'
+          package main
+          import ("os";"encoding/json";"strconv")
+          func main(){
+            cwd,err:=os.Getwd();if err!=nil{panic(err)}
+            key:="unknown";switch os.Getenv("MISTRAL_API_KEY"){case "":key="clear";case "fixture-ambient-switch":key="ambient"}
+            payload:=map[string]any{"cwd":cwd,"args":os.Args[1:],"home":os.Getenv("VIBE_HOME"),"store":os.Getenv("VIBE_TOKEN_STORE"),"keyring":os.Getenv("VIBE_TEST_DISABLE_KEYRING"),"key":key}
+            f,err:=os.OpenFile(os.Getenv("COPY_RECORD"),os.O_CREATE|os.O_APPEND|os.O_WRONLY,0600);if err!=nil{panic(err)};err=json.NewEncoder(f).Encode(payload);if err!=nil{panic(err)};f.Close()
+            if len(os.Args)>1 && os.Args[1]=="--parent"{return}
+            n,err:=strconv.Atoi(os.Getenv("COPY_CHILD_EXIT"));if err!=nil{panic(err)};os.Exit(n)
+          }
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'recorder.go') -Encoding utf8NoBOM
+          $bin=Join-Path $env:LEDGER_FIXTURE 'bin with spaces'
+          New-Item -ItemType Directory -Path $bin | Out-Null
+          $env:GO111MODULE='off'
+          $env:GOWORK='off'
+          $env:GOTOOLCHAIN='local'
+          go env GOOS GOARCH
+          go build -trimpath -o (Join-Path $bin 'vibe.exe') (Join-Path $env:RUNNER_TEMP 'recorder.go')
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          node config/scripts/workspace-package-build/build-workspace-packages.mjs
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          pnpm exec esbuild src/shared/ai-vault/resume/vibe-history-copy-command.ts --bundle --platform=node --format=cjs --outfile=out/main/verify-history-copy.cjs
+      - name: Resolve synthetic account owner after switching accounts
+        shell: pwsh
+        run: |
+          @'
+          import { buildVibeHistoryCopyCommand } from '../../shared/ai-vault/resume/vibe-history-copy-command'
+          import { prepareAiVaultSessionResume } from '../ipc/ai-vault/ai-vault-resume'
+          import { execSync } from 'node:child_process'
+          import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+          import { tmpdir } from 'node:os'
+          import { join } from 'node:path'
+          import { expect, it, vi } from 'vitest'
+          import { buildAgentResumeStartupPlan } from '../../shared/agent-launch/startup/tui-agent-resume-startup'
+          import {
+            tokenizeStartupCommand,
+            buildShellCommandFromArgv
+          } from '../../shared/agent-launch/startup/tui-agent-startup-shell'
+          import { buildAiVaultLocalResumeStartup } from '../../shared/ai-vault/resume/ai-vault-resume-startup'
+          import {
+            resolveVibeTerminalSession,
+            resolveVibeHistoryStores,
+            resolveVibeHistoryResumeEnv
+          } from '../mistral-vibe/vibe-history-stores'
+          import { isolatedScanRoots } from '../ai-vault/scanner-fixtures/session-scanner-test-fixtures'
+          import { scanAiVaultSessions } from '../ai-vault/session-scanner'
+          import { applyManagedDataAccountEnvironment } from './launch-environment'
+          import * as accounts from './service'
+
+          it.each(['default'])(
+            'resumes a %s History store in its owning Vibe account after switching accounts',
+            async (layout) => {
+              const root = await mkdtemp(join(process.env.LEDGER_FIXTURE!, 'History owner accounts '))
+              try {
+                vi.stubEnv('VIBE_HOME', join(root, 'system'))
+                vi.stubEnv('MISTRAL_API_KEY', 'synthetic-system-key')
+                const service = new accounts.ManagedDataAccountService(join(root, 'managed-data-accounts'))
+                vi.spyOn(accounts, 'getManagedDataAccountService').mockReturnValue(service)
+                await writeFile(join(root, 'auth_mechanism.json'), '{"version":1,"mechanism":"api_key"}')
+                await writeFile(join(root, '.env'), 'MISTRAL_API_KEY="synthetic-key"')
+                await service.add('mistral-vibe', root, 'A')
+                const home = service.launchEnvironment('mistral-vibe').VIBE_HOME
+                const saved =
+                  layout === 'default' ? join(home, 'logs', 'session') : join(root, 'separate-history')
+                if (layout !== 'default') {
+                  await writeFile(
+                    join(home, 'config.toml'),
+                    `[session_logging]\nsave_dir = ${JSON.stringify(layout === 'relative' ? 'separate-history' : saved)}`
+                  )
+                }
+                const sessionId = 'a4e3289a-785a-4488-b238-f404d687c1b6'
+                const dir = join(saved, 'unified', sessionId)
+                const generation = '0000000000000001'
+                await mkdir(join(dir, 'generations', generation), { recursive: true })
+                await writeFile(
+                  join(dir, 'CURRENT'),
+                  JSON.stringify({
+                    store_format: 'mistral.vibe.unified-session-store/v1',
+                    session_id: sessionId,
+                    generation
+                  })
+                )
+                await writeFile(
+                  join(dir, 'generations', generation, 'projection-state.json'),
+                  JSON.stringify({
+                    session_id: sessionId,
+                    snapshot: { session: { id: sessionId } },
+                    session_api: { agent_config: { workdir: root }, turn_outcomes: { first: true } }
+                  })
+                )
+                await service.add('mistral-vibe', root, 'B')
+                expect(service.launchEnvironment('mistral-vibe').VIBE_HOME).not.toBe(home)
+
+                const result = await scanAiVaultSessions({
+                  ...isolatedScanRoots(root),
+                  wslHomeDirs: [],
+                  mistralVibeSessionDirs: (await resolveVibeHistoryStores([root])).map(
+                    (store) => store.rootDir
+                  )
+                })
+                const session = result.sessions.find((row) => row.sessionId === sessionId)
+                expect.assert(session)
+                const prepared = await prepareAiVaultSessionResume(
+                  {
+                    agent: session.agent,
+                    executionHostId: session.executionHostId,
+                    filePath: session.filePath,
+                    sessionId,
+                    codexHome: null,
+                    vibeCopyCwd: session.cwd
+                  },
+                  {}
+                )
+                expect(prepared).toEqual({
+                  useRealCodexHome: false,
+                  vibeCopyAccount: { home, managed: true }
+                })
+                const { vibeCopyAccount } = prepared
+                expect.assert(vibeCopyAccount)
+
+                const active=service.launchEnvironment('mistral-vibe').VIBE_HOME
+                expect(active).not.toEqual(vibeCopyAccount.home)
+                expect(session.cwd).toEqual(root)
+                await writeFile(join(process.env.LEDGER_FIXTURE!, 'descriptor.json'),JSON.stringify({
+                  session:{sessionId:session.sessionId,cwd:session.cwd},
+                  account:vibeCopyAccount,active
+                }))
+                console.log('EVIDENCE History scanner and host preparation resolved the saved account A after selecting B')
+              } finally {vi.restoreAllMocks();vi.unstubAllEnvs()}
+            },90000
+          )
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'owner.fixture.ts') -Encoding utf8NoBOM
+          $profile=Join-Path $env:LEDGER_FIXTURE 'test-profile'
+          New-Item -ItemType Directory -Path $profile | Out-Null
+          foreach ($key in @('HOME','USERPROFILE','XDG_CONFIG_HOME','XDG_DATA_HOME','CLAUDE_CONFIG_DIR','CODEX_HOME','ORCA_USER_DATA_DIR')) { [Environment]::SetEnvironmentVariable($key,$profile,'Process') }
+          $file='src/main/managed-data-accounts/verify-copy-owner.fixture.test.ts'
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'owner.fixture.ts') -Destination $file
+          pnpm exec vitest run --config config/vitest.config.ts $file --maxWorkers=2 --reporter=verbose
+      - name: Execute copied text in real Command Prompt and PowerShell
+        if: always() && steps.dependencies.outcome == 'success'
+        shell: pwsh
+        run: |
+          @'
+          const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'),assert=require('node:assert/strict');
+          const root=process.env.LEDGER_FIXTURE;
+          const {buildVibeHistoryCopyCommand:copy}=require(path.resolve('out/main/verify-history-copy.cjs'));
+          const recorder=path.join(root,'bin with spaces','vibe.exe');
+          const detached=path.join(root,'parent working directory');fs.mkdirSync(detached,{recursive:true});
+          const descriptor=path.join(root,'descriptor.json'),verified=fs.existsSync(descriptor);
+          let cfg;
+          if(verified)cfg=JSON.parse(fs.readFileSync(descriptor,'utf8'));
+          else{
+            cfg={session:{sessionId:'a4e3289a-785a-4488-b238-f404d687c1b6',cwd:path.join(root,'synthetic session cwd')},account:{managed:true,home:path.join(root,'account A home')},active:path.join(root,'account B home')};
+            for(const p of [cfg.account.home,cfg.active,cfg.session.cwd])fs.mkdirSync(p,{recursive:true});
+          }
+          assert.notEqual(cfg.account.home,cfg.active);assert(cfg.account.managed);
+          assert.equal(cfg.session.sessionId,'a4e3289a-785a-4488-b238-f404d687c1b6');
+          console.log('EVIDENCE descriptor',verified?'host-verified after actual account switch':'standalone descriptor only');
+          const normalized=p=>path.resolve(p).toLowerCase();
+          const failures=[];
+          function run(name,fn){try{fn();console.log('CASE PASS',name)}catch(e){failures.push(name);console.error('CASE FAIL',name,e.message)}}
+          function guard(text){
+            for(const secret of ['fixture-ambient-switch','synthetic-system-key','synthetic-key','synthetic-pref-key'])assert(!text.includes(secret));
+          }
+          const shellPath=(shell,exe)=>shell==='cmd'?'"'+exe+'"':"& '"+exe.replaceAll("'","''")+"'";
+          for(const [shell,exe] of [['cmd','cmd.exe'],['powershell','pwsh.exe'],['powershell','powershell.exe']]){
+            for(const [scenario,ret] of [['ok',0],['child-error',37],['cwd-error',0]]){
+              run(exe+' '+scenario,()=>{
+                const session=scenario==='cwd-error'?{...cfg.session,cwd:path.join(root,'absent cwd')}:cfg.session;
+                const line=copy(session,cfg.account,shell,shellPath(shell,recorder));
+                guard(line);
+                const record=path.join(root,exe+'-'+scenario+'.ndjson');
+                const parent=shellPath(shell,recorder)+' --parent';
+                const env={};
+                for(const k of Object.keys(process.env))if(/^(?:systemroot|windir|systemdrive|comspec|path|pathext|psmodulepath|programfiles(?:\(x86\))?|programdata|temp|tmp|processor_architecture)$/i.test(k))env[k]=process.env[k];
+                Object.assign(env,{ORCA_BACKGROUND_LAUNCH:'1',HOME:detached,USERPROFILE:detached,VIBE_HOME:cfg.active,VIBE_TOKEN_STORE:'parent-store',VIBE_TEST_DISABLE_KEYRING:'parent-ring',MISTRAL_API_KEY:'fixture-ambient-switch',COPY_RECORD:record,COPY_CHILD_EXIT:String(ret)});
+                let args,script;
+                if(shell==='cmd'){
+                  args=['/d','/q','/v:off'];script=[line,'set "SAVED_CODE=%errorlevel%"',parent,'exit /b %SAVED_CODE%',''].join('\r\n')
+                }else{
+                  const file=path.join(root,exe+'-'+scenario+'.ps1');
+                  script=["$ErrorActionPreference='Stop'","$PSNativeCommandUseErrorActionPreference=$false","$global:LASTEXITCODE=0","try {",line,"$savedCode=$LASTEXITCODE","} catch { $savedCode=92; [Console]::Error.WriteLine($_.Exception.Message) }",parent,"exit $savedCode"].join('\r\n');
+                  fs.writeFileSync(file,'\ufeff'+script);args=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',file];script=undefined
+                }
+                const child=cp.spawnSync(exe,args,{cwd:detached,env,windowsHide:true,encoding:'utf8',input:script,timeout:30000});if(child.error)throw child.error;
+                const rows=fs.existsSync(record)?fs.readFileSync(record,'utf8').trim().split(/\r?\n/).map(x=>JSON.parse(x)):[];
+                console.log('EVIDENCE shell',exe,scenario,'status='+child.status,'recordRows='+rows.length);
+                const after=rows.at(-1);assert(after,'no parent record');assert.deepEqual(after.args,['--parent']);assert.equal(normalized(after.cwd),normalized(detached));assert.equal(normalized(after.home),normalized(cfg.active));assert.equal(after.key,'ambient');assert.equal(after.store,'parent-store');assert.equal(after.keyring,'parent-ring');
+                if(scenario==='cwd-error'){assert.equal(rows.length,1);assert.notEqual(child.status,0);return}
+                assert.equal(rows.length,2,'missing child invocation: '+child.stderr.slice(0,200));const before=rows[0];assert.deepEqual(before.args,['--resume',session.sessionId]);assert.equal(normalized(before.cwd),normalized(session.cwd));assert.equal(normalized(before.home),normalized(cfg.account.home));assert.equal(before.store,'file');assert.equal(before.keyring,'1');assert.equal(before.key,'clear');
+                assert.equal(child.status,ret)
+              })
+            }
+          }
+          run('documented cmd refusals for each input',()=>{
+            let count=0;for(const c of ['%','!','"','&','|','<','>','(',')','^'])for(const field of ['cwd','home','id']){
+              const s={...cfg.session},a={...cfg.account};if(field==='home')a.home+='x'+c+'x';else if(field==='cwd')s.cwd+='x'+c+'x';else s.sessionId+='x'+c+'x';
+              assert.throws(()=>copy(s,a,'cmd','vibe.exe'),/cannot be copied for Command Prompt/);count++;
+            }
+            for(const shell of ['cmd','powershell']){
+              assert.throws(()=>copy({...cfg.session,sessionId:'abc\nxyz'},cfg.account,shell),/control character/);
+              assert.throws(()=>copy(cfg.session,cfg.account,shell,'other.exe'),/direct Vibe executable/);
+              assert.throws(()=>copy(cfg.session,cfg.account,shell,'vibe.exe extra'),/direct Vibe executable/);
+            }console.log('EVIDENCE refusals',count,'cmd path cases and six shell-independent cases');
+          });
+          if(failures.length)process.exitCode=1;
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'copy.cjs') -Encoding utf8NoBOM
+          node "$env:RUNNER_TEMP/copy.cjs"
