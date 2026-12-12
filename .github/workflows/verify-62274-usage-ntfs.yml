@@ -1,0 +1,251 @@
+name: Windows 11 Vibe usage ACL and SQLite comparison
+on:
+  push:
+    branches: [verify-62274-usage-ntfs-822cfe7a78]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Windows 11 ARM64 NTFS - ${{ matrix.role }}
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - role: candidate
+            product: 822cfe7a78a752efbe1c3c1f58b2e32cc53fdcbb
+            tree: 5d2b462e1ee7c3306d461a7be58ada74ca48b8bc
+          - role: baseline
+            product: 2c80618248a21122802583d75d7ce9bf24330718
+            tree: f3f4671e8450e081ba09a291864efff84f8dada6
+    env:
+      CASE_ROLE: ${{ matrix.role }}
+      PRODUCT_SHA: ${{ matrix.product }}
+      PRODUCT_TREE: ${{ matrix.tree }}
+      ORCA_BACKGROUND_LAUNCH: '1'
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Pin product and identify the scan token and NTFS volume
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $integrated='822cfe7a78a752efbe1c3c1f58b2e32cc53fdcbb'
+          if ((git rev-parse 'HEAD^') -ne $integrated) {throw 'Expected integrated parent'}
+          $diff=@(git diff --name-status $integrated HEAD)
+          if ($diff.Count -ne 1 -or $diff[0] -ne "A`t.github/workflows/verify-62274-usage-ntfs.yml") {throw 'Workflow overlay must add only this file'}
+          git checkout --detach $env:PRODUCT_SHA
+          if ($LASTEXITCODE -or (git rev-parse HEAD) -ne $env:PRODUCT_SHA -or (git rev-parse 'HEAD^{tree}') -ne $env:PRODUCT_TREE -or (git status --porcelain)) {throw 'Incorrect product worktree'}
+          Write-Host "EVIDENCE pinned product $env:PRODUCT_SHA tree $env:PRODUCT_TREE overlay $env:GITHUB_SHA"
+          $os=Get-CimInstance Win32_OperatingSystem
+          $volume=Get-Volume -DriveLetter ([IO.Path]::GetPathRoot($env:RUNNER_TEMP)[0])
+          if ($os.ProductType -ne 1 -or $os.Caption -notmatch 'Windows 11' -or $env:RUNNER_ARCH -ne 'ARM64' -or $volume.FileSystem -ne 'NTFS') {throw 'Windows 11 ARM64 NTFS required'}
+          $id=[Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal=[Security.Principal.WindowsPrincipal]::new($id)
+          $admin=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Host "EVIDENCE OS $($os.Caption) $($os.Version), build $($os.BuildNumber), $($os.OSArchitecture); volume $($volume.DriveLetter) $($volume.FileSystem)"
+          Write-Host "EVIDENCE ephemeral Windows identity $($id.Name); administrator enabled=$admin; token SID $($id.User.Value)"
+          "ACL_SCAN_SID=$($id.User.Value)" >> $env:GITHUB_ENV
+          $root=Join-Path $env:RUNNER_TEMP ('orca-usage-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          "USAGE_FIXTURE=$root" >> $env:GITHUB_ENV
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: node
+          cache-pnpm-store: 'false'
+          cache-pnpm-verification: 'false'
+          persist-native-cache: 'false'
+      - name: Build the stock production main target
+        shell: pwsh
+        env:
+          ORCA_ELECTRON_VITE_TARGET: main
+        run: |
+          pnpm run build:electron-vite
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          if (-not (Test-Path 'out/main/usage-scan-worker-entry.js')) {throw 'Missing production worker'}
+          Write-Host "EVIDENCE production worker SHA256 $((Get-FileHash out/main/usage-scan-worker-entry.js).Hash) Node $(node -v)"
+      - name: Prepare fixture readers and native ACL controls
+        shell: pwsh
+        run: |
+          @'
+          const {build}=require(require.resolve('esbuild',{paths:[process.cwd()]}));
+          const apis=[
+            ['openVibeLedger','./src/main/mistral-vibe-analytics/ledger-database.ts'],
+            ['vibeUsageHash,vibeLiveUsageRoot','./src/main/mistral-vibe-analytics/live-usage-index.ts'],
+            ['rollupIntegrity','./src/main/mistral-vibe-analytics/ledger-scan-recovery.ts'],
+            ['readUsageSourceCache','./src/main/usage/cache/usage-source-cache-file.ts'],
+            ['loadWindowsSecurity','./src/shared/secure-storage/windows-security-addon.ts']
+          ];
+          build({stdin:{contents:apis.map(([n,p])=>'export {'+n+'} from '+JSON.stringify(p)).join(';'),loader:'ts',resolveDir:process.cwd()},bundle:true,format:'cjs',platform:'node',packages:'external',outfile:'out/main/usage-fixture-api.cjs'}).catch(e=>{console.error(e);process.exitCode=1});
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'usage-fixture-build.cjs') -Encoding utf8NoBOM
+          node (Join-Path $env:RUNNER_TEMP usage-fixture-build.cjs)
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          @'
+          param([ValidateSet("deny","restore")][string]$Mode,[string]$Target)
+          $ErrorActionPreference='Stop'
+          $root=[IO.Path]::GetFullPath($env:USAGE_FIXTURE)
+          $account=Join-Path $root 'retention\managed-data-accounts\mistral-vibe\11111111-1111-4111-8111-111111111111'
+          if ([IO.Path]::GetFullPath($Target) -ne $account) {throw 'Expected disposable account subtree'}
+          $id=[Security.Principal.WindowsIdentity]::GetCurrent()
+          if ($id.User.Value -ne $env:ACL_SCAN_SID) {throw 'Identity differs from scan process'}
+          $dacl=Get-Acl -LiteralPath $account
+          $rule=[Security.AccessControl.FileSystemAccessRule]::new($id.User,[Security.AccessControl.FileSystemRights]::ListDirectory,[Security.AccessControl.InheritanceFlags]::ContainerInherit,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Deny)
+          if ($Mode -eq 'deny') {$dacl.AddAccessRule($rule)} else {$dacl.RemoveAccessRuleSpecific($rule)}
+          Set-Acl -LiteralPath $account -AclObject $dacl
+          Write-Host "EVIDENCE ACL $Mode ListDirectory for scanning user, container inheritance only, at disposable account"
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'usage-fixture-acl.ps1') -Encoding utf8NoBOM
+          @'
+          const assert = require('node:assert/strict')
+          const fs = require('node:fs/promises')
+          const os = require('node:os')
+          const path = require('node:path')
+          const { execFileSync } = require('node:child_process')
+          const { Worker } = require('node:worker_threads')
+          const { join } = path
+          const api = require(path.resolve('out/main/usage-fixture-api.cjs'))
+          const entry = path.resolve('out/main/usage-scan-worker-entry.js')
+          const fixtureRoot = process.env.USAGE_FIXTURE
+          const candidate = process.env.CASE_ROLE === 'candidate'
+          const evidence = (label,x) => console.log('EVIDENCE '+label+' '+JSON.stringify(x))
+          function client(profile,worktrees=[]) {
+            const cache = {path:join(profile,'source.json'),schemaVersion:2,worktreeFingerprint:null}
+            let seq=0, worker
+            const stop = async()=> { if(worker) {await worker.terminate(); worker=undefined} }
+            function ask(body) {
+              worker ??= new Worker(entry,{workerData:{vibeHistoryOwner:true}})
+              const w=worker, id=++seq
+              return new Promise((resolve,reject)=>{
+                const timer=setTimeout(()=>end(Error('production worker request timed out')),45000)
+                const seen=m=>{if(m.id===id && 'ok' in m) m.ok?end(null,m.value):end(Error(m.error))}
+                const end=(error,result)=>{clearTimeout(timer);w.off('message',seen);w.off('error',end);if(error)reject(error);else resolve(result)}
+                w.on('message',seen);w.once('error',end);w.postMessage({id,providerId:'mistral-vibe',...body})
+              })
+            }
+            return {cache,stop,scan:homes=>ask({operation:'scan',homes,sourceCache:cache,worktrees}),append:(home,events)=>ask({operation:'appendVibeUsage',batch:{home,userData:profile,openedAt:0,heads:[],events}})}
+          }
+          const balances=r=>Object.fromEntries(r.sessions.map(x=>[x.sessionId,x.totalTokens]))
+          const listed=r=>Object.keys(balances(r)).sort()
+          const full=r=>({sessions:[...r.sessions].sort((a,b)=>a.sessionId.localeCompare(b.sessionId)),daily:r.dailyAggregates})
+          async function projection(home,id,total) {
+            const dir=join(home,'logs/session/unified',id), generation='0000000000000001',gen=join(dir,'generations',generation)
+            await fs.mkdir(gen,{recursive:true})
+            await fs.writeFile(join(dir,'CURRENT'),JSON.stringify({store_format:'mistral.vibe.unified-session-store/v1',session_id:id,generation}))
+            await fs.writeFile(join(gen,'projection-state.json'),JSON.stringify({session_id:id,session_api:{agent_config:{workdir:home,completion:{model:'native'}},turn_outcomes:{one:{}}},snapshot:{session:{id,createdAt:1000,updatedAt:2000,tokenUsage:{inputTokens:total,cachedInputTokens:1,outputTokens:0}}}}))
+          }
+          function live(home,id,before,after,day,previousCached=0){
+            return {sessionId:id,turnId:'one',eventKey:id+':one:'+after+':0',timestamp:day,model:'ledger',cwd:home,inputTokens:after-before,outputTokens:0,totalTokens:after-before,cachedInputTokens:0,reasoningOutputTokens:0,previousCounts:{inputTokens:before,outputTokens:0,cachedInputTokens:previousCached},token:'obs-'+after,receivedAt:1}
+          }
+          const denyScript=path.join(process.env.RUNNER_TEMP,'usage-fixture-acl.ps1')
+          function acl(mode,at) {assert(path.relative(fixtureRoot,at).startsWith('retention'+path.sep));execFileSync('pwsh',['-NoProfile','-NonInteractive','-File',denyScript,mode,at],{stdio:'inherit',windowsHide:true})}
+          async function control(target) {
+            try {return (await fs.readdir(target)).sort()} catch(e){return e.code}
+          }
+          async function retention(){
+            const profile=join(fixtureRoot,'retention'),account=join(profile,'managed-data-accounts','mistral-vibe','11111111-1111-4111-8111-111111111111')
+            const owner=join(account,'data'),healthy=join(profile,'healthy'),native=join(owner,'logs/session/unified')
+            const scanner=client(profile,[owner,healthy].map((path,i)=>({path,repoId:'repo',worktreeId:'wt-'+i,displayName:'project-'+i})))
+            const read=()=>scanner.scan([owner,healthy]), nativeCache=async()=>(await api.readUsageSourceCache(scanner.cache)).find(x=>x.id==='only')
+            let aclApplied=false
+            try {
+              await fs.mkdir(healthy,{recursive:true})
+              await projection(owner,'only',9);await projection(owner,'shared',5)
+              await scanner.append(healthy,[live(healthy,'healthy',0,4,'2026-03-02T10:00:00Z')])
+              const cold=await read()
+              evidence('cold',{totals:balances(cold),warn:cold.scanWarning})
+              assert.deepEqual(balances(cold),{only:9,shared:5,healthy:4});assert.equal(cold.scanWarning,null)
+              const row=await nativeCache()
+              assert.deepEqual(row.ledgerHomes,[]);assert.deepEqual(row.readingHomes,[api.vibeUsageHash(owner)])
+              assert.equal(api.rollupIntegrity(row),row.integrity)
+              evidence('verified cold owner',{ledgerOwners:row.ledgerHomes.length,selectedReadingOwnerMatches:true,integrityMatches:true})
+              assert.deepEqual(await control(native),['only','shared'])
+              const sec=api.loadWindowsSecurity();assert(sec.userSid,sec.error);assert.equal(sec.userSid,process.env.ACL_SCAN_SID)
+              assert.equal(sec.addon.getDaclAces(account).aces.some(a=>a.type===1 && a.sid===sec.userSid),false)
+              await scanner.stop();acl('deny',account);aclApplied=true
+              const a=await control(account), n=await control(native), b=await control(healthy)
+              evidence('directory enumeration',{account:a,unified:n,healthy:Array.isArray(b)?'readable':b})
+              assert(['EPERM','EACCES'].includes(a));assert(['EPERM','EACCES'].includes(n));assert(Array.isArray(b))
+              const inherited=sec.addon.getDaclAces(native).aces.some(x=>x.type===1 && x.sid===sec.userSid && (x.flags&16) && (x.mask&1))
+              assert(inherited)
+              evidence('ACL',{workerIdentityMatches:true,ownedRoot:true,accountDenyList:true,nativeInheritedDenyList:true})
+              await scanner.append(healthy,[live(healthy,'healthy',0,8,'2026-03-02T10:00:00Z'),live(healthy,'shared',5,7,'2026-03-01T10:00:00Z',1)])
+              const denied=await read()
+              evidence('partial',{totals:balances(denied),warn:denied.scanWarning})
+              if(candidate){assert.deepEqual(balances(denied),{only:9,shared:7,healthy:8});assert(denied.scanWarning?.includes(owner))}
+              else {assert(!listed(denied).includes('only'));assert.equal(balances(denied).healthy,8)}
+              await scanner.stop()
+              const reopened=await read()
+              assert.deepEqual(full(reopened),full(denied));assert.equal(reopened.scanWarning,denied.scanWarning)
+              evidence('new worker and reopened source cache',{totals:balances(reopened),warningMatches:true,allSessionsAndDailyMatch:true})
+              acl('restore',account);aclApplied=false
+              assert.deepEqual(await control(native),['only','shared'])
+              assert(!sec.addon.getDaclAces(native).aces.some(x=>x.type===1 && x.sid===sec.userSid))
+              await projection(owner,'only',12);const restored=await read()
+              evidence('access restored',{totals:balances(restored),warn:restored.scanWarning,unified:'enumerable'})
+              assert.deepEqual(balances(restored),{only:12,shared:7,healthy:8});assert.equal(restored.scanWarning,null)
+              await scanner.stop();const warm=await read();assert.equal(warm.scanWarning,null);assert.deepEqual(full(warm),full(restored))
+              acl('deny',account);aclApplied=true
+              assert(['EPERM','EACCES'].includes(await control(native)))
+              const selectedAgain=await read()
+              if(candidate){assert.equal(balances(selectedAgain).only,12);assert(selectedAgain.scanWarning?.includes(owner))}
+              const removed=await scanner.scan([healthy])
+              evidence('owner removed',{totals:balances(removed),warn:removed.scanWarning})
+              assert(!listed(removed).includes('only'));assert.equal(removed.scanWarning,null)
+              assert(!removed.sessions.some(s=>s.locationBreakdown.some(x=>x.worktreeId==='wt-0')))
+              assert(!removed.dailyAggregates.some(x=>x.worktreeId==='wt-0'))
+            } finally {await scanner.stop();if(aclApplied)acl('restore',account)}
+          }
+          async function mixed(){
+            const profile=join(fixtureRoot,'mixed'),a=join(profile,'imported'),b=join(profile,'live')
+            const dir=api.vibeLiveUsageRoot(a);await fs.mkdir(dir,{recursive:true});await fs.mkdir(b)
+            const base={sessionId:'s',turnId:'t',eventKey:'s:t:3:0',timestamp:'2026-03-01T10:00:00Z',model:'priced',cwd:a,inputTokens:3,outputTokens:0,cachedInputTokens:2,totalTokens:3,reasoningOutputTokens:0}
+            await fs.writeFile(join(dir,api.vibeUsageHash(base.eventKey)+'.json'),JSON.stringify(base))
+            for(const home of [a,b])await fs.writeFile(join(home,'config.toml'),'[models.priced]\ninput_price=2\ncached_input_price=1\noutput_price=4\n')
+            const scanner=client(profile)
+            try {
+              await scanner.append(b,[{...base,eventKey:'s:t:4:0',inputTokens:4,totalTokens:4,previousCounts:{inputTokens:0,outputTokens:0,cachedInputTokens:0},token:'b',receivedAt:1}])
+              const snapshot=r=>{assert.equal(r.sessions.length,1);const s=r.sessions[0];return {input:s.totalInputTokens,cached:s.totalCachedInputTokens,turns:s.eventCount,usd:s.estimatedCostUsd}}
+              const result=await scanner.scan([a,b]), stats=snapshot(result)
+              evidence('mixed ledger first scan',stats)
+              assert.equal(stats.input,4);assert.equal(stats.cached,candidate?2:4);assert.equal(stats.turns,1);assert.equal(stats.usd,candidate?0.000006:0.000004)
+              const parts=result.dailyAggregates;assert.equal(parts.reduce((v,p)=>v+p.cachedInputTokens,0),stats.cached)
+              await scanner.stop();const warm=await scanner.scan([a,b]);assert.deepEqual(full(warm),full(result));assert.equal(warm.scanWarning,null)
+              for(const [home,table,event] of [[a,'legacy','s:t:3:0'],[b,'events','s:t:4:0']]){
+                const db=await api.openVibeLedger(profile,home,false)
+                try {const records=db.prepare('SELECT body FROM '+table).all();assert.equal(records.length,1);const row=JSON.parse(records[0].body);assert.equal(row.eventKey,event);assert.equal(row.cachedInputTokens,2);if(table==='legacy')assert.equal(row.previousCounts,undefined);else assert.deepEqual(row.previousCounts,{inputTokens:0,outputTokens:0,cachedInputTokens:0});evidence('SQLite '+table,{rows:1,eventKey:event,input:row.inputTokens,cached:row.cachedInputTokens,prior:row.previousCounts??null})}finally{db.close()}
+              }
+              evidence('mixed ledger restart',{...stats,allSessionsAndDailyMatch:true})
+            }finally{await scanner.stop()}
+          }
+          async function main(){
+           assert.equal(process.platform,'win32');assert.equal(process.arch,'arm64');assert.equal(process.env.ORCA_BACKGROUND_LAUNCH,'1');assert.equal(os.homedir(),process.env.USERPROFILE)
+           const sec=api.loadWindowsSecurity();assert.equal(sec.userSid,process.env.ACL_SCAN_SID,sec.error)
+           for(const [name,run] of [['native-only',retention],['mixed',mixed]]){
+             try {await run();console.log('PASS '+name)}catch(e){console.error('FAIL '+name,e);process.exitCode=1}
+           }
+          }
+          main().catch(e=>{console.error(e);process.exitCode=1})
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'usage-fixture.cjs') -Encoding utf8NoBOM
+      - name: Run the production worker under a real ACL denial and inspect SQLite overlap
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=$env:USAGE_FIXTURE
+          $profile=Join-Path $root 'synthetic-home'
+          $dirNames=@('orca','vibe','app-data','local-app-data','temp')
+          New-Item -ItemType Directory -Path $profile -ErrorAction Stop | Out-Null
+          foreach ($d in $dirNames) {New-Item -ItemType Directory -Path (Join-Path $profile $d) -ErrorAction Stop | Out-Null}
+          $env:USERPROFILE=$profile
+          $env:HOME=$profile
+          $env:APPDATA=Join-Path $profile 'app-data'
+          $env:LOCALAPPDATA=Join-Path $profile 'local-app-data'
+          $env:VIBE_HOME=Join-Path $profile 'vibe'
+          $env:ORCA_USER_DATA_PATH=Join-Path $profile 'orca'
+          $env:TEMP=Join-Path $profile 'temp'
+          $env:TMP=$env:TEMP
+          $env:VIBE_TEST_DISABLE_KEYRING='1'
+          node (Join-Path $env:RUNNER_TEMP 'usage-fixture.cjs')
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
