@@ -1,0 +1,236 @@
+name: Windows 11 native Vibe ledger validation
+on:
+  push:
+    branches: [verify-62274-ledger-c42f281c-win11]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      PRODUCT_SHA: c42f281c0ca53af3bb8874e9a9b1a9cf53b659f3
+      PRODUCT_TREE: 5f8bbf3d7cdc94ff46c5e3121cfb4539b642445b
+    steps:
+      - name: Confirm native Windows edition and NTFS volume
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem
+          $volume = Get-Volume -DriveLetter $env:SystemDrive[0]
+          $os | Select-Object Caption, Version, BuildNumber, OSArchitecture, ProductType | Format-List
+          $volume | Select-Object DriveLetter, FileSystemType | Format-List
+          if ($os.ProductType -ne 1 -or ([int]$os.BuildNumber) -lt 22000 -or $os.Caption -notmatch 'Windows 11') { throw 'Windows 11 client required' }
+          if ($volume.FileSystemType -ne 'NTFS') { throw 'NTFS required' }
+          $root = Join-Path ([IO.Path]::GetPathRoot($env:SystemRoot)) ("OrcaLedgerValidation-" + $env:GITHUB_RUN_ID)
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          icacls $root /grant '*S-1-5-11:(OI)(CI)(RX)' | Out-Null
+          if ($LASTEXITCODE) { throw 'Failed to prepare disposable positive-control root' }
+          "LEDGER_FIXTURE=$root" >> $env:GITHUB_ENV
+          "VIBE_HOME=$(Join-Path $root 'system-fixture')" >> $env:GITHUB_ENV
+          "VIBE_TEST_DISABLE_KEYRING=1" >> $env:GITHUB_ENV
+          "VIBE_TOKEN_STORE=file" >> $env:GITHUB_ENV
+          "Windows: $($os.Caption), build $($os.BuildNumber), $($os.OSArchitecture), volume $($volume.FileSystemType)." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the only validation diff and switch to the exact product tree
+        shell: pwsh
+        run: |
+          $parent = git rev-parse 'HEAD^'
+          if ($parent -ne $env:PRODUCT_SHA) { throw 'Unexpected product parent' }
+          $paths = @(git diff --name-status $parent HEAD)
+          $paths | Write-Output
+          if ($paths.Count -ne 1 -or $paths[0] -ne "A`t.github/workflows/verify-62274-windows-ledger.yml") { throw 'Validation ref must add only the workflow' }
+          git checkout --detach $env:PRODUCT_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $sha = git rev-parse HEAD
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($sha -ne $env:PRODUCT_SHA -or $tree -ne $env:PRODUCT_TREE) { throw 'Product identity mismatch' }
+          "Product commit $sha, tree $tree, validation commit $env:GITHUB_SHA."
+          "Product commit $sha, tree $tree, validation commit $env:GITHUB_SHA. The validation commit adds just this workflow." >> $env:GITHUB_STEP_SUMMARY
+      - uses: ./.github/actions/install-node-dependencies
+        id: dependencies
+        with:
+          native-runtime: node
+          cache-pnpm-store: 'false'
+          persist-native-cache: 'false'
+      - name: Check production ledger writer, scanner, real DACLs and OS read denial
+        id: ledger
+        shell: pwsh
+        env:
+          NATIVE_TEST: |
+            import { execFileSync } from 'node:child_process'
+            import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from 'node:fs'
+            import { dirname, join } from 'node:path'
+            import { expect, it } from 'vitest'
+            import { loadWindowsSecurity } from '../../shared/secure-storage/windows-security-addon'
+            import { appendVibeLedgerBatch } from './ledger-append'
+            import { openVibeLedger, vibeLedgerPath } from './ledger-database'
+            import { VibeLiveUsage } from './live-usage'
+            import { scanMistralVibeUsage } from './scanner'
+
+            it('protects the real Windows ledger, reads committed usage and denies another OS identity access to live SQLite files', async () => {
+              expect(process.platform).toBe('win32')
+              const root = process.env.LEDGER_FIXTURE!
+              const home = join(root, 'vibe-home')
+              const userData = join(root, 'orca-profile')
+              mkdirSync(home)
+              mkdirSync(userData)
+              const database = vibeLedgerPath(userData, home)
+              const directory = dirname(database)
+              expect(existsSync(directory)).toBe(false)
+              const observe = (writer: VibeLiveUsage, turnId: string, inputTokens: number, outputTokens: number, cachedInputTokens: number) => {
+                writer.record({ sessionId: 'ledger-fixture', turnId, model: 'synthetic-model', cwd: home, at: 1796817600000, counts: { inputTokens, outputTokens, cachedInputTokens } })
+              }
+              const writer = new VibeLiveUsage(home, (error) => { throw error }, appendVibeLedgerBatch, () => userData)
+              observe(writer, 'turn-1', 17, 7, 5)
+              await writer.drain()
+
+              const loaded = loadWindowsSecurity()
+              if ('error' in loaded) throw new Error(loaded.error)
+              expect(loaded.modulePath).toBeTruthy()
+              const sids = [loaded.userSid, 'S-1-5-18', 'S-1-5-32-544'].sort()
+              const acl = (path: string) => loaded.addon.getDaclAces(path)!
+              const assertPrivate = (path: string, role: string, inherited: boolean) => {
+                const rules = acl(path)
+                expect(rules.protected, role).toBe(!inherited)
+                expect(rules.aces.map(a => a.sid).sort(), role).toEqual(sids)
+                for (const ace of rules.aces) {
+                  expect(ace.type, role).toBe(0)
+                  expect(ace.mask & 0x1f01ff, role).toBe(0x1f01ff)
+                  expect(Boolean(ace.flags & 0x10), role).toBe(inherited)
+                  if (role === 'directory') expect(ace.flags & 3).toBe(3)
+                }
+                console.log('ACL:', role, inherited ? 'inherited' : 'protected', 'current user, SYSTEM, Administrators; full control')
+              }
+              assertPrivate(directory, 'directory', false)
+              assertPrivate(database, 'database', false)
+              const reader = (await openVibeLedger(userData, home, false))!
+              const scan = () => scanMistralVibeUsage([], [home], undefined, [], userData)
+              let denyError: unknown
+              try {
+                expect(reader.pragma('journal_mode', { simple: true })).toBe('wal')
+                observe(writer, 'turn-2', 30, 11, 6)
+                await writer.drain()
+                expect(reader.prepare('SELECT count(*) AS n FROM events').get()).toEqual({ n: 2 })
+                for (const suffix of ['-wal', '-shm']) {
+                  const file = database + suffix
+                  expect(statSync(file).size).toBeGreaterThan(0)
+                  assertPrivate(file, suffix.slice(1), true)
+                  const fd = openSync(file, 'r')
+                  try { expect(readSync(fd, Buffer.alloc(1), 0, 1, 0)).toBe(1) } finally { closeSync(fd) }
+                }
+                const hot = await scan()
+                expect(hot.sessions).toHaveLength(1)
+                expect(hot.sessions[0]).toMatchObject({ sessionId: 'ledger-fixture', totalTokens: 41, totalCachedInputTokens: 6, eventCount: 2 })
+                console.log('Two production writer appends are visible to the open reader and scanner (41 total, 6 cached).')
+                try {
+                  const result = execFileSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', join(root, 'read-probe.ps1'), '-Database', database], { encoding: 'utf8', timeout: 90000 })
+                  console.log(result.trim())
+                } catch (error) { denyError = error }
+              } finally { reader.close() }
+
+              for (const path of [directory, database]) {
+                const ace = path === directory ? '*S-1-5-11:(OI)(CI)(RX)' : '*S-1-5-11:(R)'
+                execFileSync('icacls', [path, '/grant', ace])
+                expect(acl(path).aces.some(a => a.sid === 'S-1-5-11' && a.type === 0)).toBe(true)
+              }
+              const cold = await scan()
+              expect(cold.sessions).toHaveLength(1)
+              expect(cold.sessions[0]).toMatchObject({ sessionId: 'ledger-fixture', totalTokens: 41, totalCachedInputTokens: 6, eventCount: 2 })
+              expect(cold.dailyAggregates.reduce((sum, day) => sum + day.totalTokens, 0)).toBe(41)
+              assertPrivate(directory, 'directory', false)
+              assertPrivate(database, 'database', false)
+              console.log('After closing all handles, the production scanner removed both deliberately added Authenticated Users grants and returned the same usage.')
+              if (denyError) throw denyError
+            }, 150000)
+          ACCESS_CHECK: |
+            param([Parameter(Mandatory)][string]$Database)
+            $ErrorActionPreference = 'Stop'
+            # Verify actual OS read access while SQLite is open, including its sidecars.
+            $source = @'
+            using System;
+            using System.IO;
+            using System.ComponentModel;
+            using System.Runtime.InteropServices;
+            using System.Security.Principal;
+            using Microsoft.Win32.SafeHandles;
+            public static class LedgerAccess {
+              [DllImport("advapi32.dll", EntryPoint="LogonUserW", SetLastError=true, CharSet=CharSet.Unicode)]
+              private static extern bool LogonUser(string name, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
+
+              public static void Check(string name, string password, string control, string[] paths) {
+                SafeAccessTokenHandle token;
+                if (!LogonUser(name, ".", password, 3, 0, out token))
+                  throw new Win32Exception(Marshal.GetLastWin32Error());
+                using (token) {
+                  WindowsIdentity.RunImpersonated(token, () => {
+                    using (var identity = WindowsIdentity.GetCurrent()) {
+                      if (!identity.Name.EndsWith("\\" + name, StringComparison.OrdinalIgnoreCase) ||
+                          new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                        throw new InvalidOperationException("Expected a second standard local principal.");
+                    }
+                    if (File.ReadAllText(control) != "read-control")
+                      throw new InvalidOperationException("The read control was unavailable.");
+                    foreach (var path in paths) {
+                      try {
+                        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                          stream.ReadByte();
+                        }
+                      } catch (UnauthorizedAccessException) { continue; }
+                      throw new InvalidOperationException("Unexpected file access: " + Path.GetFileName(path));
+                    }
+                  });
+                }
+              }
+            }
+            '@
+            Add-Type -TypeDefinition $source
+            $localName = 'Ledger' + [Guid]::NewGuid().ToString('N').Substring(0, 10)
+            $password = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)) + 'aA9!'
+            $account = New-LocalUser -Name $localName -Password (ConvertTo-SecureString $password -AsPlainText -Force) -Description 'Disposable hosted CI read check'
+            $control = Join-Path (Split-Path -Parent $Database) 'disposable-read-control.txt'
+            try {
+              [IO.File]::WriteAllText($control, 'read-control')
+              icacls $control /grant "*$($account.SID.Value):(R)" | Out-Null
+              if ($LASTEXITCODE) { throw 'Could not set the positive read control on the test fixture.' }
+              [LedgerAccess]::Check($localName, $password, $control, @($Database, "$Database-wal", "$Database-shm"))
+              Write-Output 'Standard-user read control passed in the same directory; NTFS denied database, WAL and SHM reads.'
+            } finally {
+              Remove-LocalUser -SID $account.SID
+              Remove-Item -Force -LiteralPath $control -ErrorAction SilentlyContinue
+            }
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node -p '"Node " + process.version + " " + process.platform + "/" + process.arch'
+          $harness = 'src/main/mistral-vibe-analytics/fork-native-ledger-validation.test.ts'
+          if (Test-Path $harness) { throw 'Unexpected source collision' }
+          try {
+            [IO.File]::WriteAllText((Join-Path $pwd $harness), $env:NATIVE_TEST)
+            [IO.File]::WriteAllText((Join-Path $env:LEDGER_FIXTURE 'read-probe.ps1'), $env:ACCESS_CHECK)
+            node node_modules/vitest/vitest.mjs run --config config/vitest.config.ts $harness --maxWorkers=1 --reporter=verbose --disableConsoleIntercept
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            'Verified live directory/DB/WAL/SHM DACLs, denied another local principal all three files, positive read control passed, and verified a cold scan repaired overly broad database and directory DACLs.' >> $env:GITHUB_STEP_SUMMARY
+          } finally {
+            Remove-Item -Force -LiteralPath $harness -ErrorAction SilentlyContinue
+          }
+      - name: Run existing account and scanner regressions on native Windows
+        if: always() && steps.dependencies.outcome == 'success'
+        shell: pwsh
+        run: |
+          node node_modules/vitest/vitest.mjs run --config config/vitest.config.ts src/main/managed-data-accounts/mistral-vibe-accounts.test.ts src/main/mistral-vibe-analytics/scanner.test.ts --maxWorkers=2 --reporter=verbose
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          'Existing focused account and scanner regressions passed.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Remove synthetic fixture and verify tracked product sources
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:LEDGER_FIXTURE -and (Test-Path -LiteralPath $env:LEDGER_FIXTURE)) { Remove-Item -LiteralPath $env:LEDGER_FIXTURE -Recurse -Force }
+          if (Test-Path .git) {
+            git diff --exit-code HEAD --
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
