@@ -1,0 +1,179 @@
+name: Windows 11 Claude transcript attribution
+on:
+  push:
+    branches: [verify-62274-claude-alias-base-2c80618248]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      PRODUCT_SHA: 2c80618248a21122802583d75d7ce9bf24330718
+      PRODUCT_TREE: f3f4671e8450e081ba09a291864efff84f8dada6
+    steps:
+      - name: Confirm native Windows edition and NTFS volume
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem
+          $volume = Get-Volume -DriveLetter $env:SystemDrive[0]
+          $os | Select-Object Caption, Version, BuildNumber, OSArchitecture, ProductType | Format-List
+          $volume | Select-Object DriveLetter, FileSystemType | Format-List
+          if ($os.ProductType -ne 1 -or ([int]$os.BuildNumber) -lt 22000 -or $os.Caption -notmatch 'Windows 11') { throw 'Windows 11 client required' }
+          if ($volume.FileSystemType -ne 'NTFS') { throw 'NTFS required' }
+          $root = Join-Path ([IO.Path]::GetPathRoot($env:SystemRoot)) ("OrcaLedgerValidation-" + $env:GITHUB_RUN_ID)
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          icacls $root /grant '*S-1-5-11:(OI)(CI)(RX)' | Out-Null
+          if ($LASTEXITCODE) { throw 'Failed to prepare disposable positive-control root' }
+          "LEDGER_FIXTURE=$root" >> $env:GITHUB_ENV
+          "VIBE_HOME=$(Join-Path $root 'system-fixture')" >> $env:GITHUB_ENV
+          "VIBE_TEST_DISABLE_KEYRING=1" >> $env:GITHUB_ENV
+          "VIBE_TOKEN_STORE=file" >> $env:GITHUB_ENV
+          "Windows: $($os.Caption), build $($os.BuildNumber), $($os.OSArchitecture), volume $($volume.FileSystemType)." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the only validation diff and switch to the exact product tree
+        shell: pwsh
+        run: |
+          $parent = git rev-parse 'HEAD^'
+          if ($parent -ne $env:PRODUCT_SHA) { throw 'Unexpected product parent' }
+          $paths = @(git diff --name-status $parent HEAD)
+          $paths | Write-Output
+          if ($paths.Count -ne 1 -or $paths[0] -ne "A`t.github/workflows/verify-62274-claude-alias.yml") { throw 'Validation ref must add only the workflow' }
+          git checkout --detach $env:PRODUCT_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $sha = git rev-parse HEAD
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($sha -ne $env:PRODUCT_SHA -or $tree -ne $env:PRODUCT_TREE) { throw 'Product identity mismatch' }
+          "Product commit $sha, tree $tree, validation commit $env:GITHUB_SHA."
+          "Product commit $sha, tree $tree, validation commit $env:GITHUB_SHA. The validation commit adds just this workflow." >> $env:GITHUB_STEP_SUMMARY
+      - uses: ./.github/actions/install-node-dependencies
+        id: dependencies
+        with:
+          native-runtime: node
+          cache-pnpm-store: 'false'
+          persist-native-cache: 'false'
+      - name: Compile exact production worker
+        shell: pwsh
+        run: |
+          @'
+          const path=require('node:path'),esbuild=require(path.resolve('node_modules/esbuild'));
+          const common={format:'cjs',platform:'node',bundle:true,packages:'external'};
+          (async()=>{
+            await esbuild.build({...common,entryPoints:['src/main/usage/scan-worker/usage-scan-worker-entry.ts'],outfile:'out/main/usage-observed.cjs'});
+            const src=[
+              ['getUsageWorktreeFingerprint','./src/main/usage/worktree-attribution/usage-worktree-refs'],
+              ['vibeLedgerPath,openVibeLedger','./src/main/mistral-vibe-analytics/ledger-database'],
+              ['vibeUsageHash,vibeLiveUsageRoot','./src/main/mistral-vibe-analytics/live-usage-index'],
+              ['readUsageSourceCache','./src/main/usage/cache/usage-source-cache-file']
+            ].map(([names,f])=>'export {'+names+'} from '+JSON.stringify(f)+';').join('\n');
+            await esbuild.build({...common,stdin:{contents:src,resolveDir:process.cwd(),loader:'ts'},outfile:'out/main/usage-native-fixture-api.cjs'});
+          })().catch(err=>{console.error(err);process.exitCode=1});
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'build.cjs') -Encoding utf8NoBOM
+          node config/scripts/workspace-package-build/build-workspace-packages.mjs
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          node "$env:RUNNER_TEMP/build.cjs"
+      - name: Exercise native junction loss and return through the compiled worker
+        shell: pwsh
+        run: |
+          @'
+          const fs=require('node:fs'),fsp=require('node:fs/promises'),p=require('node:path');
+          const {workerData,parentPort}=require('node:worker_threads');
+          let listings={},touched={},gated=null;
+          const check=file=>{const r=p.relative(workerData.profile,p.resolve(String(file)));if(r==='..'||r.startsWith('..'+p.sep)||p.isAbsolute(r))throw Error('Enumeration outside synthetic profile: '+file)};
+          for(const obj of [fs,fsp])for(const name of ['readdir','readdirSync','opendir','opendirSync']){
+            const original=obj[name];if(!original)continue;
+            obj[name]=function(file,...args){
+              check(file);file=String(file);listings[file]=(listings[file]||0)+1;
+              const answer=original.call(this,file,...args);
+              if(obj===fsp&&name==='readdir'&&workerData.barrier&&file===workerData.barrier.dir){
+                return answer.catch(async error=>{
+                  if(!gated&&['EPERM','EACCES'].includes(error.code)&&fs.existsSync(workerData.barrier.signal+'.ready')){
+                    gated=error.code;fs.writeFileSync(workerData.barrier.signal+'.restore','1');
+                    for(let n=0;!fs.existsSync(workerData.barrier.signal+'.done');n++){if(n>800)throw Error('Restore timed out');await new Promise(r=>setTimeout(r,25))}
+                  }
+                  throw error;
+                });
+              }
+              return answer;
+            };
+          }
+          const stat=fsp.stat;fsp.stat=function(file,...args){if(workerData.barrier&&String(file)===workerData.barrier.dir)touched[file]=(touched[file]||0)+1;return stat.call(this,file,...args)};
+          let transcriptOpens={},worktreeRealpaths=0;
+          const open=fsp.open;fsp.open=function(file,...args){if(String(file).endsWith('.jsonl')&&String(file).includes(p.join('.claude','projects'))){const name=p.basename(file);transcriptOpens[name]=(transcriptOpens[name]||0)+1}return open.call(this,file,...args)};
+          const realpath=fsp.realpath;fsp.realpath=function(file,...args){if(['alias','old','new','ordinary','historic','child'].includes(p.basename(String(file))))worktreeRealpaths++;return realpath.call(this,file,...args)};
+          const send=parentPort.postMessage.bind(parentPort);
+          parentPort.postMessage=r=>send('ok' in r?{...r,listings,touched,gated,transcriptOpens,worktreeRealpaths}:r);
+          parentPort.on('message',()=>{listings={};touched={};gated=null;transcriptOpens={};worktreeRealpaths=0});
+          require(workerData.bundle);
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'worker-observer.cjs') -Encoding utf8NoBOM
+          @'
+          const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'),assert=require('node:assert/strict');
+          const {Worker}=require('node:worker_threads');
+          const api=require(path.resolve('out/main/usage-native-fixture-api.cjs'));
+          const root=fs.mkdtempSync(path.join(process.env.LEDGER_FIXTURE,'usage-validation-'));
+          const workers=new Set(),probes=new Set();let fail=0;
+          const json=(f,v)=>fs.writeFileSync(f,JSON.stringify(v)),mkdir=(...p)=>{const dir=path.join(...p);fs.mkdirSync(dir,{recursive:true});return dir};
+          const read=f=>JSON.parse(fs.readFileSync(f,'utf8'));
+          const ref=(p,id)=>({path:p,repoId:'repo',worktreeId:id,displayName:id});
+          const fingerprint=refs=>api.getUsageWorktreeFingerprint(new Map([['repo',refs]]));
+          const wait=ms=>new Promise(r=>setTimeout(r,ms));
+          async function run(name,fn){try{await fn();console.log('PASS',name)}catch(e){fail++;console.error('FAIL',name,e.stack)}}
+          function client(profile,barrier){
+            for(const key of ['HOME','USERPROFILE','APPDATA','LOCALAPPDATA','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME','ORCA_USER_DATA_PATH','ORCA_DEV_USER_DATA_PATH','ORCA_USER_DATA_DIR','CLAUDE_CONFIG_DIR','CODEX_HOME','VIBE_HOME','GROK_HOME'])process.env[key]=profile;
+            for(const key of Object.keys(process.env))if(/API_KEY|AUTH_TOKEN|ORCA_DATA_ACCOUNT/.test(key))delete process.env[key];
+            const worker=new Worker(path.join(__dirname,'worker-observer.cjs'),{workerData:{profile,barrier,bundle:path.resolve(process.env.FIXTURE_BUNDLE || 'out/main/usage-observed.cjs')},env:{...process.env,ORCA_BACKGROUND_LAUNCH:'1',TZ:'UTC'}});
+            workers.add(worker);let id=0;const pending=new Map();
+            worker.on('message',r=>{if('ok' in r){pending.get(r.id)?.(r);pending.delete(r.id)}});
+            worker.on('error',error=>{for(const resolve of pending.values())resolve({ok:false,error:String(error)})});
+            return {close:()=>worker.terminate(),ask:async body=>{
+              const key=++id;let timeout;const r=await new Promise((resolve,reject)=>{pending.set(key,resolve);timeout=setTimeout(()=>reject(Error('worker request timeout')),50000);worker.postMessage({...body,id:key})}).finally(()=>clearTimeout(timeout));
+              assert.equal(r.ok,true,r.error);return r
+            }};
+          }
+          const junction=(link,target)=>fs.symlinkSync(target,link,process.platform==='win32'?'junction':'dir');
+          const profile=mkdir(root,'profile with spaces');
+          const dir=mkdir(profile,'.claude','projects','synthetic');
+          const store=mkdir(profile,'worktrees'),literal=path.join(store,'alias'),target=mkdir(profile,'target'),saved=path.join(profile,'offline'),other=mkdir(profile,'other'),physicalChild=mkdir(target,'child');
+          const nestedAlias=path.join(literal,'branch'),nestedOwner=mkdir(profile,'nested owner');
+          const escape=mkdir(profile,'outside'),next=mkdir(profile,'next');
+          junction(literal,target);junction(path.join(target,'branch'),nestedOwner);junction(path.join(target,'exit'),escape);
+          mkdir(next,'child');mkdir(next,'branch');
+          const refs=[ref(store,'outer'),ref(literal,'alias'),ref(physicalChild,'child'),ref(nestedAlias,'nested'),ref(other,'other')];
+          const emit=(id,cwd)=>fs.writeFileSync(path.join(dir,id+'.jsonl'),JSON.stringify({type:'assistant',sessionId:id,timestamp:'2026-01-02T00:30:00Z',cwd,requestId:id,message:{id,model:'claude-sonnet-4-6',usage:{input_tokens:100,output_tokens:10,cache_read_input_tokens:20}}})+'\n');
+          let c;
+          const restart=async()=>{if(c)await c.close();c=client(profile)};
+          const scan=async(cache='sources.json')=>c.ask({operation:'scan',providerId:'claude',profileDirs:[],worktrees:refs,sourceCache:{path:path.join(profile,cache),schemaVersion:7,worktreeFingerprint:fingerprint(refs)}});
+          function inspect(label,r,expected,warm=false){
+           const rows=Object.fromEntries(r.value.sessions.map(s=>[s.sessionId,s.primaryWorktreeId]));
+           const totals=r.value.sessions.map(s=>[s.totalInputTokens,s.totalOutputTokens,s.totalCacheReadTokens,s.turnCount]);
+           const valid=totals.every(t=>t.join(',')==='100,10,20,1')&&r.value.dailyAggregates.reduce((a,d)=>a+d.inputTokens,0)===100*Object.keys(expected).length;
+           console.log('EVIDENCE',label,JSON.stringify(rows),'opens='+JSON.stringify(r.transcriptOpens),'totals='+valid);
+           try{assert.deepEqual(rows,expected);assert.ok(valid);if(warm)assert.deepEqual(r.transcriptOpens,{});console.log('PASS',label)}catch(error){fail++;console.error('FAIL',label,error.message)}
+          }
+          (async()=>{
+           emit('historic',target);emit('historical-nested',path.join(literal,'child'));emit('historical-escape',path.join(literal,'exit'));emit('ordinary',other);
+           let expected={historic:'alias','historical-nested':'child','historical-escape':null,ordinary:'other'};
+           await restart();inspect('initial canonical and escape',await scan(),expected);
+           fs.renameSync(target,saved);await restart();
+           emit('literal',literal);emit('sub',path.join(literal,'sub'));emit('nested',nestedAlias);emit('child',path.join(literal,'child'));emit('prefix',literal+'-sibling');emit('canonical',target);emit('returns-to-nested',path.join(literal,'later'));
+           Object.assign(expected,{literal:'alias',sub:'alias',nested:'nested',child:'child',prefix:'outer',canonical:'alias','returns-to-nested':'alias'});
+           inspect('missing target with cached physical and registered spellings',await scan(),expected);
+           await restart();inspect('missing target warm after restart',await scan(),expected,true);
+           const fresh={...expected,historic:null,'historical-nested':'alias','historical-escape':'alias',canonical:null,child:'alias'};
+           inspect('cold missing target without saved mappings',await scan('offline-cold.json'),fresh);
+           fs.renameSync(saved,target);junction(path.join(target,'later'),nestedOwner);await restart();
+           Object.assign(expected,{'returns-to-nested':'nested'});
+           inspect('same target returns with nested realpath',await scan(),expected);inspect('returned target cold',await scan('returned-cold.json'),expected);
+           await restart();inspect('returned target warm after restart',await scan(),expected,true);
+           fs.unlinkSync(literal);junction(literal,next);await restart();
+           Object.assign(expected,{historic:null,'historical-nested':'alias','historical-escape':'alias',child:'alias',canonical:null,'returns-to-nested':'alias'});
+           inspect('different target after restart',await scan(),expected);inspect('different target cold',await scan('next-cold.json'),expected);
+           inspect('different target warm',await scan(),expected,true);
+          })().catch(error=>{fail++;console.error(error.stack)}).finally(async()=>{for(const w of workers)await w.terminate();fs.rmSync(root,{recursive:true,force:true});if(fail)process.exitCode=1});
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'cases.cjs') -Encoding utf8NoBOM
+          node "$env:RUNNER_TEMP/cases.cjs"
