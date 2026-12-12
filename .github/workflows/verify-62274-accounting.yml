@@ -1,0 +1,267 @@
+name: Windows 11 Vibe accounting recovery and retry
+on:
+  push:
+    branches: [verify-62274-accounting-cf18a997ca]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      PRODUCT_SHA: cf18a997ca07c83caa24a5c16931024e5169e55f
+      PRODUCT_TREE: 881ab50cc07e9c61f131f67fd5b3a8f359721e89
+    steps:
+      - name: Confirm native Windows edition and NTFS volume
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem
+          $volume = Get-Volume -DriveLetter $env:SystemDrive[0]
+          $os | Select-Object Caption, Version, BuildNumber, OSArchitecture, ProductType | Format-List
+          $volume | Select-Object DriveLetter, FileSystemType | Format-List
+          if ($os.ProductType -ne 1 -or ([int]$os.BuildNumber) -lt 22000 -or $os.Caption -notmatch 'Windows 11') { throw 'Windows 11 client required' }
+          if ($volume.FileSystemType -ne 'NTFS') { throw 'NTFS required' }
+          $root = Join-Path ([IO.Path]::GetPathRoot($env:SystemRoot)) ("OrcaLedgerValidation-" + $env:GITHUB_RUN_ID)
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          icacls $root /grant '*S-1-5-11:(OI)(CI)(RX)' | Out-Null
+          if ($LASTEXITCODE) { throw 'Failed to prepare disposable positive-control root' }
+          "LEDGER_FIXTURE=$root" >> $env:GITHUB_ENV
+          "VIBE_HOME=$(Join-Path $root 'system-fixture')" >> $env:GITHUB_ENV
+          "VIBE_TEST_DISABLE_KEYRING=1" >> $env:GITHUB_ENV
+          "VIBE_TOKEN_STORE=file" >> $env:GITHUB_ENV
+          "Windows: $($os.Caption), build $($os.BuildNumber), $($os.OSArchitecture), volume $($volume.FileSystemType)." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the only validation diff and switch to the exact product tree
+        shell: pwsh
+        run: |
+          $parent = git rev-parse 'HEAD^'
+          if ($parent -ne $env:PRODUCT_SHA) { throw 'Unexpected product parent' }
+          $paths = @(git diff --name-status $parent HEAD)
+          $paths | Write-Output
+          if ($paths.Count -ne 1 -or $paths[0] -ne "A`t.github/workflows/verify-62274-accounting.yml") { throw 'Validation ref must add only the workflow' }
+          git checkout --detach $env:PRODUCT_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $sha = git rev-parse HEAD
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($sha -ne $env:PRODUCT_SHA -or $tree -ne $env:PRODUCT_TREE) { throw 'Product identity mismatch' }
+          "Product commit $sha, tree $tree, validation commit $env:GITHUB_SHA."
+          "Product commit $sha, tree $tree, validation commit $env:GITHUB_SHA. The validation commit adds just this workflow." >> $env:GITHUB_STEP_SUMMARY
+      - uses: ./.github/actions/install-node-dependencies
+        id: dependencies
+        with:
+          native-runtime: node
+          cache-pnpm-store: 'false'
+          persist-native-cache: 'false'
+      - name: Build production worker and verify workflow native runtime input
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if (-not (Select-String -Quiet -LiteralPath .github/workflows/performance-contracts.yml -Pattern '^          native-runtime: node$')) {throw 'Expected performance workflow native-runtime=node'}
+          node config/scripts/workspace-package-build/build-workspace-packages.mjs
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          @'
+          const path=require('node:path');
+          const esbuild=require(path.resolve('node_modules/esbuild'));
+          const common={format:'cjs',platform:'node',bundle:true,packages:'external'};
+          (async()=>{
+            await esbuild.build({...common,entryPoints:['src/main/usage/scan-worker/usage-scan-worker-entry.ts'],outfile:'out/main/fixed-worker.cjs'});
+            const dir='./src/main/mistral-vibe-analytics/';
+            const imports=[
+              ['VibeLiveUsage',dir+'live-usage.ts'],['RetryableVibeLedgerError',dir+'ledger-write-error.ts'],
+              ['openVibeLedger,vibeLedgerPath',dir+'ledger-database.ts'],['appendVibeLedgerBatch',dir+'ledger-append.ts'],
+              ['readVibeRecoveryCopy,saveVibeRecoveryCopy',dir+'ledger-recovery-copy.ts'],
+              ['loadWindowsSecurity','./src/shared/secure-storage/windows-security-addon.ts']
+            ].map(([names,file])=>'export {'+names+'} from '+JSON.stringify(file)+';').join('\n');
+            await esbuild.build({...common,stdin:{contents:imports,loader:'ts',resolveDir:process.cwd()},outfile:'out/main/fixed-api.cjs'});
+          })().catch(e=>{console.error(e);process.exitCode=1});
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'build.cjs') -Encoding utf8NoBOM
+          node "$env:RUNNER_TEMP/build.cjs"
+      - name: Run private SQLite, recovery, retry and warm scan
+        shell: pwsh
+        run: |
+          @'
+          const { parentPort, workerData } = require('node:worker_threads');
+          const fs = require('node:fs');
+          let metrics;
+          const builtin = process.getBuiltinModule.bind(process);
+          const sqlite = builtin('node:sqlite');
+          class ObservedDatabase extends sqlite.DatabaseSync {
+            constructor(file, options) {
+              super(file,options); this.file=String(file);
+              if (metrics && this.file.endsWith('.recovery')) metrics.recoveryOpens++;
+            }
+            prepare(sql) {
+              const statement=super.prepare(sql), file=this.file;
+              return new Proxy(statement,{get(target,key){
+                const value=Reflect.get(target,key,target);
+                if (typeof value !== 'function') return value;
+                if(key!=='run') return value.bind(target);
+                return (...args)=>{
+                  const result=value.apply(target,args);
+                  if(metrics && file.endsWith('.recovery')) {
+                    metrics.recoveryStatements++;
+                    if (/INSERT OR IGNORE INTO legacy|DELETE FROM legacy/.test(sql)) metrics.recoveryChanges+=Number(result.changes);
+                  }
+                  return result;
+                };
+              }});
+            }
+            close() {
+              if (metrics && this.file.endsWith('.recovery')) {
+                for (const suffix of ['', '-wal', '-shm']) {
+                  const info=fs.statSync(this.file+suffix,{throwIfNoEntry:false});
+                  if(info) metrics.recoveryModes.push([suffix,info.mode&0o777]);
+                }
+              }
+              super.close();
+            }
+          }
+          process.getBuiltinModule = name=> name==='node:sqlite' ? {...sqlite,DatabaseSync:ObservedDatabase} : builtin(name);
+          const post=parentPort.postMessage.bind(parentPort);
+          parentPort.postMessage = value=>post('ok' in value ? {...value, metrics} : value);
+          parentPort.on('message',()=>{metrics={recoveryOpens:0,recoveryStatements:0,recoveryChanges:0,recoveryModes:[]};});
+          // Fail before any account/provider directory enumeration outside the disposable profile.
+          for (const object of [fs,require('node:fs/promises')]) for(const key of ['readdir','readdirSync','opendir','opendirSync']) {
+            if(typeof object[key]!=='function') continue;
+            const original=object[key];
+            object[key]=function(file,...args) {
+              const path=require('node:path');const rel=path.relative(path.resolve(workerData.profile),path.resolve(String(file)));
+              if(rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel)) throw new Error('Unconfined enumeration: '+file);
+              return original.call(this,file,...args);
+            };
+          }
+          require(workerData.bundle);
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'worker-observer.cjs') -Encoding utf8NoBOM
+          @'
+          const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
+          const {Worker}=require('node:worker_threads');
+          const result={platform:process.platform,arch:process.arch,node:process.version};
+          const scratch=fs.mkdtempSync(path.join(process.env.LEDGER_FIXTURE,'profiles-'));
+          const home=path.join(scratch,'host-home');fs.mkdirSync(home);
+          for(const key of ['HOME','USERPROFILE','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME','CLAUDE_CONFIG_DIR','CODEX_HOME','VIBE_HOME','GROK_HOME','ORCA_USER_DATA_DIR','ORCA_DATA_DIR'])process.env[key]=home;
+          for(const key of Object.keys(process.env))if(/API_KEY|AUTH_TOKEN|ORCA_DATA_ACCOUNT/.test(key))delete process.env[key];
+          process.env.ORCA_BACKGROUND_LAUNCH='1';process.env.TZ='UTC';
+          const clients=new Set();
+          function client(version,profile){
+            const worker=new Worker(path.join(__dirname,'worker-observer.cjs'),{workerData:{profile,bundle:path.resolve('out/main',version+'-worker.cjs')},env:{...process.env}});
+            clients.add(worker);
+            let id=0;const pending=new Map();
+            worker.on('message',r=>{if('ok'in r){pending.get(r.id)?.(r);pending.delete(r.id)}});
+            worker.on('error',error=>{console.error(error);process.exitCode=1;for(const resolve of pending.values())resolve({ok:false,error:String(error)})});
+            return {close:()=>worker.terminate(),ask:body=>new Promise(resolve=>{const key=++id;pending.set(key,resolve);worker.postMessage({...body,id:key})})};
+          }
+          const counts=input=>({inputTokens:input,cachedInputTokens:0,outputTokens:0});
+          function event(turn,before,after){return {sessionId:'s',turnId:turn,eventKey:`s:${turn}:${after}:0`,timestamp:'2026-01-02T00:30:00.000Z',cwd:null,model:'model',previousCounts:counts(before),...counts(after-before),totalTokens:after-before,reasoningOutputTokens:0,token:turn+after,receivedAt:1};}
+          function snapshot(r){assert.equal(r.ok,true,r.error);return {sessions:r.value.sessions,dailyAggregates:r.value.dailyAggregates};}
+          async function matrix(version){
+            const profile=path.join(scratch,version);fs.mkdirSync(profile);
+            const a=path.join(profile,'a'),b=path.join(profile,'b');
+            for(const p of[a,b]){fs.mkdirSync(p);fs.writeFileSync(path.join(p,'config.toml'),'[models.model]\ninput_price=2\ncached_input_price=1\noutput_price=4\n')}
+            const api=require(path.resolve('out/main',version+'-api.cjs'));let c=client(version,profile);
+            const append=async(home,events,heads=[])=>{const r=await c.ask({operation:'appendVibeUsage',providerId:'mistral-vibe',batch:{userData:profile,home,openedAt:0,heads,events}});assert.equal(r.ok,true,r.error);return r.value.heads};
+            const scan=(homes=[a,b],cache='sources.json')=>c.ask({operation:'scan',providerId:'mistral-vibe',homes,worktrees:[],sourceCache:{path:path.join(profile,cache),schemaVersion:1,worktreeFingerprint:null}});
+            const rows=Array.from({length:600},(_,i)=>event(String(i),i,i+1));
+            await append(a,rows);const heads=await append(b,rows);
+            const cold=await scan(),warm=await scan();
+            assert.deepEqual(snapshot(warm),snapshot(cold));assert.equal(warm.metrics.recoveryOpens,0);
+            const bytes=fs.readFileSync(api.vibeLedgerPath(profile,a));
+            fs.writeFileSync(api.vibeLedgerPath(profile,a),'corrupt ledger');
+            await append(b,[event('tail',600,605)],heads);
+            const degraded=await scan();
+            if(version==='fixed'){assert.equal(degraded.value.sessions[0].totalTokens,605);assert.equal(degraded.metrics.recoveryChanges,1);}
+            await c.close();c=client(version,profile);
+            const restart=await scan();assert.deepEqual(snapshot(restart),snapshot(degraded));
+            const removed=await scan([b],'removed.json');assert.equal(removed.value.sessions[0].totalTokens,605);
+            fs.writeFileSync(api.vibeLedgerPath(profile,a),bytes);
+            const repaired=await scan(),clean=await scan([a,b],'cold.json');assert.deepEqual(snapshot(repaired),snapshot(clean));
+            result[version]={coldTokens:cold.value.sessions[0].totalTokens,degradedTokens:degraded.value.sessions[0].totalTokens,recoveredTokens:repaired.value.sessions[0].totalTokens,cold:cold.metrics,warm:warm.metrics,degraded:degraded.metrics,restart:restart.metrics};
+            const measure=r=>[r.value.sessions[0].totalTokens,r.metrics.recoveryOpens,r.metrics.recoveryStatements,r.metrics.recoveryChanges];
+            for(const [name,r,expected] of [['cold',cold,[600,2,1202,1200]],['warm',warm,[600,0,0,0]],['degraded',degraded,[605,2,2,1]],['restart',restart,[605,1,0,0]]]){
+              console.log('EVIDENCE accounting',name,JSON.stringify(measure(r)));assert.deepEqual(measure(r),expected)
+            }
+            assert.equal(repaired.value.sessions[0].totalTokens,605);
+            console.log('EVIDENCE accounting repaired and independent cold scan agree at 605');
+            await c.close();
+          }
+          const api=require(path.resolve('out/main/fixed-api.cjs'));
+          const cp=require('node:child_process');
+          const native=process.platform==='win32'?api.loadWindowsSecurity():undefined;
+          function acl(file,role,inherited){
+            const n=fs.statSync(file);
+            if(native){
+              if(native.error)throw Error(native.error);
+              const rules=native.addon.getDaclAces(file);
+              assert.equal(rules.protected,!inherited);
+              assert.deepEqual(rules.aces.map(x=>x.sid).sort(),[native.userSid,'S-1-5-18','S-1-5-32-544'].sort());
+              for(const ace of rules.aces){
+                assert.equal(ace.type,0);assert.equal(ace.mask&0x1f01ff,0x1f01ff);
+                assert.equal(!!(ace.flags&0x10),inherited);if(role==='directory')assert.equal(ace.flags&3,3);
+              }
+            }else assert.equal(n.mode&0o777,role==='directory'?0o700:0o600);
+            if(role!=='directory'){assert(n.size>0);const fd=fs.openSync(file,'r');try{assert.equal(fs.readSync(fd,Buffer.alloc(1),0,1,0),1)}finally{fs.closeSync(fd)}}
+            console.log('EVIDENCE privacy',role,'bytes='+n.size,'inherited='+inherited);
+          }
+          async function privacy(){
+            const profile=path.join(scratch,'acl');const home=path.join(profile,'account with spaces');
+            fs.mkdirSync(home,{recursive:true});
+            if(native){assert(native.modulePath,native.error);console.log('EVIDENCE actual native addon',path.basename(native.modulePath),process.platform,process.arch)}
+            const base=api.vibeLedgerPath(profile,home);assert(!fs.existsSync(base));
+            const primary=await api.openVibeLedger(profile,home,true);const recovery=await api.openVibeLedger(profile,home,true,true);
+            try{
+              const e=event('privacy',0,7);
+              await api.appendVibeLedgerBatch({userData:profile,home,openedAt:0,heads:[],events:[e]});
+              await api.saveVibeRecoveryCopy(profile,home,'s','v1',[e]);
+              assert.deepEqual(await api.readVibeRecoveryCopy(profile,home,'s','v1'),[e]);
+              acl(path.dirname(base),'directory',false);
+              for(const [db,file,table] of [[primary,base,'events'],[recovery,base+'.recovery','legacy']]){
+                assert.equal(db.pragma('journal_mode',{simple:true}),'wal');assert.equal(db.prepare('select count(*) as n from '+table).get().n,1);
+                for(const suffix of ['','-wal','-shm'])acl(file+suffix,table+suffix,!!suffix);
+              }
+            }finally{primary.close();recovery.close()}
+            assert.equal((await api.readVibeRecoveryCopy(profile,home,'s','v1'))[0].totalTokens,7);
+            const reopened=await api.openVibeLedger(profile,home,false);
+            try{assert.equal(JSON.parse(reopened.prepare('select body from events').get().body).totalTokens,7)}finally{reopened.close()}
+          }
+          async function permissions(){
+            const profile=path.join(scratch,'permission');fs.mkdirSync(profile);const home=path.join(profile,'vibe');fs.mkdirSync(home);
+            const c=client('fixed',profile);let failed=0,commits=0;const committed=Promise.withResolvers();
+            const live=new api.VibeLiveUsage(home,()=>{},async batch=>{
+              const r=await c.ask({operation:'appendVibeUsage',providerId:'mistral-vibe',batch});
+              if(!r.ok){assert.equal(r.retryable,true,r.error);failed++;throw new api.RetryableVibeLedgerError(r.error)}
+              commits++;committed.resolve();return r.value.heads
+            },()=>profile);
+            const probe=path.join(profile,'canary');
+            const icacls=(...args)=>cp.execFileSync('icacls.exe',[profile,...args],{stdio:'pipe'});
+            if(native){assert(native.userSid);assert(!native.addon.getDaclAces(profile).aces.some(a=>a.type===1&&a.sid===native.userSid));icacls('/deny','*'+native.userSid+':(AD)')}else fs.chmodSync(profile,0o500);
+            try{
+              assert.throws(()=>fs.mkdirSync(probe),e=>['EPERM','EACCES'].includes(e.code));
+              live.record({sessionId:'s',turnId:'one',model:null,cwd:null,at:0,counts:counts(3)});
+              await assert.rejects(live.drain());assert.equal(failed,3);assert.equal(commits,0);
+              assert(!fs.existsSync(api.vibeLedgerPath(profile,home)));
+            }finally{if(native)icacls('/remove:d','*'+native.userSid);else fs.chmodSync(profile,0o700)}
+            fs.mkdirSync(probe);
+            let timer;try{await Promise.race([committed.promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('scheduled retry timeout')),20000)})])}finally{clearTimeout(timer)}
+            await live.drain();assert.equal(commits,1);
+            const rows=async()=>{const db=await api.openVibeLedger(profile,home,false);try{return db.prepare('select body from events').all().map(row=>JSON.parse(row.body).totalTokens).sort()}finally{db.close()}};
+            assert.deepEqual(await rows(),[3]);
+            const record=()=>live.record({sessionId:'s',turnId:'two',model:null,cwd:null,at:1,counts:counts(5)});
+            record();await live.drain();record();await live.drain();await live.dispose();await c.close();assert.deepEqual(await rows(),[2,3]);assert.equal(commits,2);
+            console.log('EVIDENCE permission real mkdir denied, retries='+failed+', scheduled first commit=1, rows after cumulative replay=[2,3]');
+          }
+          (async()=>{
+            for(const [name,fn] of [['privacy',privacy],['permissions',permissions],['accounting',()=>matrix('fixed')]]){
+              try{await fn();console.log('CASE PASS',name)}catch(e){console.error('CASE FAIL',name,e);process.exitCode=1}
+            }
+          })().finally(async()=>{for(const w of clients)await w.terminate();fs.rmSync(scratch,{recursive:true,force:true})});
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'matrix.cjs') -Encoding utf8NoBOM
+          node "$env:RUNNER_TEMP/matrix.cjs"
+      - name: Run applicable operation count contracts
+        if: always() && steps.dependencies.outcome == 'success'
+        shell: pwsh
+        run: |
+          pnpm test:perf:contracts src/main/mistral-vibe-analytics/legacy-ledger-import.performance.test.ts src/main/mistral-vibe-analytics/session-source-enumeration.performance.test.ts src/main/mistral-vibe-analytics/session-readings.performance.test.ts --reporter=verbose --maxWorkers=2
