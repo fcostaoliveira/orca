@@ -1,0 +1,419 @@
+name: Windows 11 Vibe terminal briefs and idle mailbox
+on:
+  push:
+    branches: [verify-62274-terminal-integrated-7c6c9ae70d]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: ${{ matrix.case }} / Windows 11 / real Vibe TUI
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - case: integrated-base
+            revision: '0ed857cbcfdcba47c2cb07b88999707401fe7d40'
+            tree: '61a3d774c09b70fbe75179f64b1ec2f629f64f63'
+          - case: candidate
+            revision: '7c6c9ae70d06d6cedcbce8abbdb511a1f002d350'
+            tree: '300c2d1229565667c90067d99d7cf87970b26af5'
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+    steps:
+      - name: Confirm Windows 11 client
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $os | Select-Object Caption, Version, BuildNumber, OSArchitecture, ProductType | Format-List
+          if ($os.ProductType -ne 1 -or $os.BuildNumber -as [int] -lt 22000 -or $os.Caption -notmatch 'Windows 11') { throw 'Windows 11 client required' }
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm workflow-only validation commit
+        shell: pwsh
+        run: |
+          $expected = '7c6c9ae70d06d6cedcbce8abbdb511a1f002d350'
+          $parent = git rev-parse 'HEAD^'
+          if ($parent -ne $expected) { throw 'Unexpected validation parent' }
+          $paths = @(git diff --name-status $parent HEAD)
+          $paths | Write-Output
+          if ($paths.Count -ne 1 -or $paths[0] -ne "A`t.github/workflows/verify-62274-vibe-terminal.yml") { throw 'Unexpected validation delta' }
+          "Validation commit $env:GITHUB_SHA adds one workflow to $parent." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.revision }}
+      - name: Verify tested product commit and tree
+        shell: pwsh
+        run: |
+          $sha = git rev-parse HEAD
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($sha -ne '${{ matrix.revision }}' -or $tree -ne '${{ matrix.tree }}') { throw 'Unexpected product revision' }
+          "Testing product $sha, tree $tree"
+          "Testing product $sha, tree $tree" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          architecture: x64
+      - name: Install and verify actual Vibe distribution
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check mistral-vibe==3.2.3
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -c "import platform,sys; print(platform.machine(), sys.version)"
+          python -c "from importlib.metadata import version; print(version('mistral-vibe')); assert version('mistral-vibe')=='3.2.3'"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          vibe --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: electron
+          cache-pnpm-store: 'false'
+      - name: Build PR host and CLI
+        shell: pwsh
+        run: |
+          if (!(Test-Path node_modules/electron/dist/electron.exe)) { node node_modules/electron/install.js; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
+          pnpm run build:cli
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm run build:electron-vite
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Exercise actual terminal workers, same-pane input and mailbox
+        shell: python
+        run: |
+          """Hosted Windows terminal journey. All provider requests go to a fixture on loopback."""
+          import concurrent.futures, http.server, json, os, re, secrets, shutil, subprocess, sys, tempfile, threading, time
+          from pathlib import Path
+          sys.stdout.reconfigure(encoding="utf-8",errors="backslashreplace")
+
+          repo = Path(os.environ.get("TEST_ORCA_BUILD",os.getcwd())).resolve()
+          root = Path(tempfile.mkdtemp(prefix="orca-vibe-tui-")).resolve()
+          data, home, work, vibe = (root / s for s in ("profile", "home", "work", "vibe"))
+          for d in (data, home, work, vibe, data/"profiles/local-default"):
+              d.mkdir(parents=True, exist_ok=True)
+          cli = [shutil.which("node"), str(repo/"out/cli/index.js")]
+          agent_bin = Path(shutil.which("vibe")).parent
+          env = {k:v for k,v in os.environ.items() if not k.startswith(("ORCA_","GITHUB_","ACTIONS_","CODEX_","MISTRAL_","GH_","AWS_","SSH_","ANTHROPIC_","OPENAI_","AZURE_")) and not re.search(r"TOKEN$|PASSWORD$|SECRET$|API_KEY$",k)}
+          env.update(HOME=str(home), USERPROFILE=str(home), ORCA_BACKGROUND_LAUNCH="1", ORCA_E2E_HEADLESS="1",
+              ORCA_E2E_HEADLESS_SERVE_WITHOUT_BROWSER="1", ORCA_E2E_USER_DATA_DIR=str(data), ORCA_E2E_HOME_DIR=str(home),
+              ORCA_USER_DATA_PATH=str(data), ORCA_DEV_USER_DATA_PATH=str(data), ORCA_DISABLE_MACOS_LOGIN_SHELL="1",
+              APPDATA=str(home/"AppData/Roaming"), LOCALAPPDATA=str(home/"AppData/Local"), XDG_CONFIG_HOME=str(home/".config"),
+              PATH=str(agent_bin)+os.pathsep+str(Path(sys.executable).parent)+os.pathsep+env["PATH"], UV_TOOL_BIN_DIR=str(agent_bin),
+              VIBE_HOME=str(vibe), VIBE_TOKEN_STORE="file", VIBE_TEST_DISABLE_KEYRING="1", MISTRAL_API_KEY="fixture",
+              NO_PROXY="localhost,127.0.0.1", HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9",
+              NODE_ENV="development", GIT_TERMINAL_PROMPT="0", PYTHONUTF8="1")
+          if os.name=="nt":
+              env.update(HOMEDRIVE=home.drive,HOMEPATH=str(home)[len(home.drive):])
+          tag=secrets.token_hex(4)
+          payload={k:(f"{k}-{tag}-BEGIN " + "fixture abc 123. "*(n//17)+f" END-{tag}-{k}") for k,n in (("START",5420),("FOLLOW",9010),("SAME",10600),("STAGED",8500))}
+          token="mail-"+secrets.token_hex(10)
+          draft="unsent-draft-"+tag
+          seen, counts, states, faults = set(), {}, {}, []
+          mail_id=mail_target=mail_token=mail_label=None
+          active_handle=None
+          active_spec="A synthetic active worker will handle an idle question "+tag
+          app=None
+          def log(msg): print(msg,flush=True)
+          def call(args,t=50):
+              p=subprocess.run(cli+args+["--json"],env=env,cwd=work,capture_output=True,encoding="utf-8",errors="replace",timeout=t)
+              if p.returncode:
+                  # Only the synthetic CLI's error code and message are needed, not invocation payloads.
+                  try:
+                      e=json.loads(p.stdout or p.stderr).get("error") or {}
+                      why=str(e.get("code"))+" "+str(e.get("message",""))[:300]
+                  except Exception: why="non-JSON CLI exit "+str(p.returncode)
+                  raise RuntimeError(" ".join(args[:2])+" "+why)
+              return json.loads(p.stdout)["result"]
+          def pick(o, names, prefix=None):
+              if isinstance(o,dict):
+                  for k in names:
+                      v=o.get(k)
+                      if isinstance(v,str) and (not prefix or v.startswith(prefix)): return v
+                  for v in o.values():
+                      if (m:=pick(v,names,prefix)): return m
+              if isinstance(o,list):
+                  for v in o:
+                      if (m:=pick(v,names,prefix)): return m
+          def until(label,f,t=70):
+              deadline=time.monotonic()+t
+              while time.monotonic()<deadline:
+                  if (v:=f()): return v
+                  time.sleep(0.7)
+              raise RuntimeError("Timed out: "+label)
+          def cli_script(name,args):
+              filename=name+".py"
+              (work/filename).write_text("import subprocess,sys\np=subprocess.run("+repr(cli+args+["--json"])+",capture_output=True,encoding='utf-8',errors='replace')\nprint(p.stdout,p.stderr)\nsys.exit(p.returncode)\n",encoding="utf-8")
+              return "python "+filename
+          def texts(m):
+              if isinstance(m,str): return [m]
+              if isinstance(m,list): return [s for child in m for s in texts(child)]
+              if isinstance(m,dict): return [s for v in m.values() for s in texts(v)]
+              return []
+          def model_action(messages):
+              users=[m for m in messages if m.get("role")=="user"]
+              current="\n".join(texts(users[-1].get("content"))) if users else ""
+              last=messages[-1]
+              result_text="\n".join(texts(last.get("content"))) if last.get("role")=="tool" else ""
+              pointer=re.search(r"orchestration brief --dispatch (ctx_[0-9a-f]+)",current)
+              if pointer and pointer.group(1) not in seen:
+                  dispatch=pointer.group(1)
+                  seen.add(dispatch)
+                  log("PROVIDER executing a Windows worker brief pointer for "+dispatch)
+                  return cli_script("brief"+dispatch,["orchestration","brief","--dispatch",dispatch]), ""
+              finding = result_text if pointer else current
+              latest=payload["FOLLOW"] if payload["FOLLOW"] in finding else payload["START"]
+              if latest in finding:
+                  race="FOLLOW" if latest==payload["FOLLOW"] else "START"
+                  if race not in seen:
+                      seen.add(race)
+                      counts[race]=1
+                      log(f"PROVIDER received complete {race} payload of {len(latest)} chars through "+("Windows CLI brief" if pointer else "direct terminal input")+".")
+                      tasks=re.findall(r"Your task ID is: (task_[0-9a-f]+)",finding) or re.findall(r"\btask_[0-9a-f]+\b",finding)
+                      dispatches=[pointer.group(1)] if pointer else re.findall(r"--dispatch-id (ctx_[0-9a-f]+)",finding)
+                      if not tasks or not dispatches: raise ValueError(f"{race} preamble missing task or dispatch")
+                      return cli_script("finish"+race,["orchestration","send","--type","worker_done","--subject",race,"--body",race+"-"+tag,"--outcome","succeeded","--task-id",tasks[-1],"--dispatch-id",dispatches[-1]]), ""
+                  if last.get("role")=="user" and not pointer: counts[race]+=1
+                  return None, "Finished "+race
+              for kind in ("SAME","STAGED"):
+                  if payload[kind] in current:
+                      counts[kind]=counts.get(kind,0)+1
+                      seen.add(kind)
+                      log(f"PROVIDER received complete {kind} payload of {len(payload[kind])} chars.")
+                      return None,"Same pane OK "+tag
+              if active_spec in finding:
+                  seen.add("ACTIVE")
+                  return None, "Ready for an active worker question"
+              if mail_target and ("orchestration check" in current or (mail_id and mail_id in current)):
+                  if ("CHECK",mail_label) not in seen:
+                      seen.add(("CHECK",mail_label))
+                      return cli_script("readmail",["orchestration","check","--terminal",mail_target,"--all"]), ""
+                  if mail_token in result_text and mail_id and mail_id in result_text and ("REPLY",mail_label) not in seen:
+                      seen.add(("REPLY",mail_label))
+                      log("PROVIDER obtained the previously unseen question token through the terminal's mailbox.")
+                      return cli_script("answermail",["orchestration","reply","--from",mail_target,"--id",mail_id,"--body",mail_token]), ""
+                  return None, "Mail handled"
+              return None,"Fixture idle"
+          class Model(http.server.BaseHTTPRequestHandler):
+              def log_message(self,*args): pass
+              def do_POST(self):
+                  if not self.path.endswith("/chat/completions"):
+                      self.send_error(404); return
+                  try:
+                      data=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                      command,answer=model_action(data["messages"])
+                      if command:
+                          schemas={t["function"]["name"]:t["function"].get("parameters",{}).get("properties",{}) for t in data.get("tools",[])}
+                          tool=next((name for name in ("powershell","git_bash","bash") if "command" in schemas.get(name,{})),None)
+                          if not tool: raise ValueError("Vibe offered no supported shell tool")
+                          log("PROVIDER invoking "+tool+" for "+command)
+                      finish="tool_calls" if command else "stop"
+                      delta={"role":"assistant","content":answer}
+                      if command:
+                          delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_"+secrets.token_hex(4),"type":"function","function":{"name":tool,"arguments":json.dumps({"command":command})}}]}
+                      frame=lambda choices: {"id":"fixture","object":"chat.completion.chunk","created":1,"model":"fixture","choices":choices}
+                      frames=[frame([{"index":0,"delta":delta,"finish_reason":None}]),frame([{"index":0,"delta":{},"finish_reason":finish}]),{**frame([]),"usage":{"prompt_tokens":50,"completion_tokens":12,"total_tokens":62}}]
+                      self.send_response(200);self.send_header("Content-Type","text/event-stream");self.end_headers()
+                      for f in frames:self.wfile.write(("data: "+json.dumps(f)+"\n\n").encode())
+                      self.wfile.write(b"data: [DONE]\n\n")
+                  except Exception as e:
+                      faults.append(type(e).__name__+": "+str(e)[:130]); self.send_error(500)
+          server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
+          threading.Thread(target=server.serve_forever,daemon=True).start()
+          (vibe/"config.toml").write_text(f'active_model="fixture"\nenable_update_checks=false\n[tools.bash]\nmax_output_bytes=100000\n[tools.git_bash]\nmax_output_bytes=100000\n[tools.powershell]\nmax_output_bytes=100000\n[[providers]]\nname="loopback"\napi_base="http://127.0.0.1:{server.server_port}/v1"\napi_key_env_var="MISTRAL_API_KEY"\nbackend="generic"\n[[models]]\nname="fixture"\nalias="fixture"\nprovider="loopback"\n')
+          (vibe/"auth_mechanism.json").write_text('{"version":1,"mechanism":"api_key"}')
+          settings={"agentDefaultSurface":"terminal","agentDefaultSurfaceChosen":True,"defaultTuiAgent":"mistral-vibe","nativeChatProviders":{"mistral-vibe":False},"agentDefaultArgs":{"mistral-vibe":"--agent auto-approve --trust"},"workspaceDir":str(root/"trees"),"telemetry":{"optedIn":False}}
+          for p in (data,data/"profiles/local-default"):
+              (p/"orca-data.json").write_text(json.dumps({"settings":settings,"onboarding":{"flowVersion":1,"closedAt":1,"outcome":"completed","lastCompletedStep":9}}))
+          for args in (["init","-b","main"],["-c","user.name=fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-m","fixture"]):
+              subprocess.run(["git",*args],cwd=work,env=env,capture_output=True,check=True)
+          electron=repo/"node_modules/electron/dist"/("electron.exe" if os.name=="nt" else "Electron.app/Contents/MacOS/Electron")
+          hostlog=(root/"host.log").open("w",encoding="utf-8")
+          worker_handle=pane=initial=None
+          def screen(h):
+              return "\n".join(texts(call(["terminal","read","--terminal",h,"--screen"],8)))
+          def composer(h):
+              rows=[row.strip() for row in screen(h).splitlines() if row.strip()]
+              for i in range(len(rows)-2,0,-1):
+                  if re.fullmatch(r"─(?: INSERT )?─{8,}(?: Ctrl\+(?:X navigate|S restore stash) ─)?",rows[i]) and re.search(r"\bctx\s",rows[i+1]):
+                      top=next((k for k in range(i-1,-1,-1) if re.match(r"^─+ ",rows[k])),None)
+                      return rows[top+1:i] if top is not None else []
+              return []
+          def chip(h):
+              rows=composer(h)
+              m=re.fullmatch(r"> \[Pasted (\d+) characters\]",rows[0]) if len(rows)==1 else None
+              return int(m[1]) if m else None
+          def diagnostics(h):
+              if not h: return
+              try:
+                  s=screen(h)
+                  # All rows are from the newly generated synthetic profile.
+                  log("Synthetic screen tail: "+repr(s[-1550:]))
+              except Exception as e: log("Screen unavailable "+str(e)[:100])
+          def windows_process_names():
+              if os.name!="nt" or not app: return
+              script=("$table=@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name); "
+                  "$ids=@("+str(app.pid)+"); for($level=0;$level -lt 12 -and $ids.Count;$level++){"
+                  "$rows=@($table|Where-Object {$ids -contains $_.ParentProcessId}); "
+                  "$rows|ForEach-Object {$_.Name}; $ids=@($rows|ForEach-Object {$_.ProcessId})}")
+              try:
+                  result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],env=env,capture_output=True,text=True,timeout=12)
+                  names=sorted({n.strip() for n in result.stdout.splitlines() if re.fullmatch(r"[\w. -]+\.exe",n.strip(),re.I)})
+                  log("Synthetic Orca process tree, executable names: "+repr(names))
+              except Exception as e: log("Process names unavailable: "+type(e).__name__)
+          def await_idle(h):
+              call(["terminal","wait","--terminal",h,"--for","tui-idle","--timeout-ms","55000"],70)
+          def check_done(kind,did=None):
+              result=call(["orchestration","check","--terminal",coord,"--run",rid,"--all","--types","worker_done"])
+              def visit(o):
+                  if isinstance(o,dict):
+                      if o.get("type")=="worker_done" and o.get("body")==kind+"-"+tag and ("succeeded" in str(o)):
+                          ds=re.findall(r"\bctx_[0-9a-f]+\b",json.dumps(o))
+                          if ds and (not did or did in ds): return did or ds[-1]
+                      return next((v for x in o.values() if (v:=visit(x))),None)
+                  if isinstance(o,list):return next((v for x in o if (v:=visit(x))),None)
+              return visit(result)
+          def scenario(name,fn,which):
+              try:
+                  fn(); states[name]="passed"
+              except Exception as e:
+                  states[name]=type(e).__name__+": "+str(e)[:300]; diagnostics(which())
+              log("CASE "+name+" "+states[name])
+          def long_start():
+              global worker_handle,initial
+              f=root/"start.txt"; f.write_text(payload["START"],encoding="utf-8")
+              result=call(["orchestration","worker-start","--run",rid,"--from",coord,"--keep-open","--worktree","path:"+str(work),"--agent","mistral-vibe","--spec-file",str(f)],100)
+              initial=pick(result,["dispatchId"],"ctx_")
+              worker_handle=pick(result,["terminal","terminalHandle","terminal_handle","workerHandle","handle","target"],"term_")
+              assert initial, "Expected a dispatch handle"
+              if not worker_handle:
+                  details=call(["orchestration","worker-show","--dispatch",initial])
+                  worker_handle=pick(details,["terminal","terminalHandle","terminal_handle","workerHandle","handle","target","assignee_handle"],"term_")
+              assert worker_handle, "Expected a live terminal handle; start keys: "+repr(list(result))
+              until("complete initial brief / worker_done",lambda: check_done("START",initial),70)
+              assert counts.get("START")==1,counts
+              log("Verified initial terminal dispatch and successful worker_done.")
+          def followup():
+              if states.get("initial")!="passed": raise RuntimeError("Initial dispatch prerequisite failed")
+              f=root/"follow.txt"; f.write_text(payload["FOLLOW"],encoding="utf-8")
+              call(["orchestration","worker-release","--dispatch",initial],45)
+              call(["orchestration","send","--from",coord,"--to","dispatch:"+initial,"--type","handoff","--subject","Fresh terminal follow-up","--body-file",str(f)],100)
+              next_id=until("follow-up worker_done",lambda: check_done("FOLLOW"),90)
+              assert next_id!=initial and counts.get("FOLLOW")==1
+              log("Verified reopened dispatch and successful follow-up worker_done.")
+          def standalone():
+              global pane
+              launched=call(["agent","launch","--worktree","path:"+str(work),"--agent","mistral-vibe","--surface","terminal"],90)
+              pane=pick(launched,["terminal","handle","terminalHandle"],"term_")
+              assert pane, "Missing standalone terminal handle"
+              await_idle(pane)
+              assert "ctx" in screen(pane).lower(),"Missing real Vibe TUI footer"
+          def mail(h,label,address=None,protect_draft=False):
+              global mail_id,mail_target,mail_token,mail_label
+              if not h: raise RuntimeError("Missing terminal for "+label)
+              await_idle(h)
+              mail_id,mail_target,mail_token,mail_label=None,h,secrets.token_hex(16),label
+              if protect_draft:
+                  call(["terminal","send","--terminal",h,"--text",draft])
+                  until("draft paint",lambda:composer(h)==["> "+draft],15)
+                  time.sleep(2.5)
+              receipt=call(["orchestration","send","--run",rid,"--from",coord,"--to",address or h,"--type","question","--subject","Synthetic "+label,"--body",mail_token])
+              mail_id=pick(receipt,["messageId","id"],"msg_")
+              assert mail_id, "missing question ID"
+              if protect_draft:
+                  time.sleep(5)
+                  assert composer(h)==["> "+draft] and ("CHECK",label) not in seen, "A notice disturbed the user's draft"
+                  log("Confirmed draft survived mail while active typing hold had expired.")
+                  call(["terminal","send","--terminal",h,"--text","\x7f"*len(draft)])
+                  until("draft cleared",lambda: "> "+draft not in composer(h),15)
+              def reply():
+                  mailbox=call(["orchestration","inbox","--terminal","run:"+rid,"--full"])
+                  def find(o):
+                      if isinstance(o,dict):
+                          if o.get("body")==mail_token and (o.get("thread_id")==mail_id or o.get("threadId")==mail_id) and o.get("subject")=="Re: Synthetic "+label: return True
+                          return any(find(v) for v in o.values())
+                      return isinstance(o,list) and any(find(v) for v in o)
+                  return find(mailbox)
+              until("idle question read and exact reply",reply,70)
+              assert ("CHECK",label) in seen and ("REPLY",label) in seen
+              log("Verified idle mailbox read and threaded token reply on "+label+".")
+          def active_mail():
+              global active_handle
+              result=call(["orchestration","worker-start","--run",rid,"--from",coord,"--worktree","path:"+str(work),"--agent","mistral-vibe","--spec",active_spec],100)
+              did=pick(result,["dispatchId"],"ctx_")
+              active_handle=pick(result,["terminal","terminalHandle","handle"],"term_")
+              assert did and active_handle, "Missing active terminal worker"
+              until("active worker handled initial instruction",lambda:"ACTIVE" in seen)
+              mail(active_handle,"active worker","dispatch:"+did)
+          def same():
+              if not pane: raise RuntimeError("Missing standalone terminal")
+              await_idle(pane)
+              windows_process_names()
+              samples=[]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                  send=pool.submit(call,["terminal","send","--terminal",pane,"--text",payload["SAME"],"--enter","--wait-submit","40"],75)
+                  while not send.done():
+                      observed=chip(pane)
+                      if observed is not None:
+                          samples.append((time.time_ns()//1000000,observed))
+                      time.sleep(.15)
+                  receipt=send.result()["send"]
+              n=len(payload["SAME"].encode())
+              written=receipt.get("bytesWritten")
+              submit=receipt.get("prompt",{}).get("submit",{})
+              entered=submit.get("enteredAt")
+              # One ASCII payload, one six-byte bracket at each end, and one byte per Enter.
+              route={n+1:"generic, one Enter",n+13:"framed, one Enter",n+14:"framed, two Enters"}.get(written,"unclassified")
+              log("SAME evidence "+json.dumps({"bytesWritten":written,"bytesOfText":n,"writer":route,"firstSubmit":submit,"screenChipCounts":sorted(set(count for _,count in samples)),"chipObservedAfterFirstEnter":any(entered is not None and stamp>entered for stamp,_ in samples)}))
+              until("complete same-pane brief",lambda:"SAME" in seen,55)
+              time.sleep(3)
+              assert counts["SAME"]==1,counts
+          def staged():
+              if not pane: raise RuntimeError("Missing standalone terminal")
+              await_idle(pane)
+              value=payload["STAGED"]
+              call(["terminal","send","--terminal",pane,"--text","\x1b[200~"+value+"\x1b[201~"])
+              size=until("actual framed Vibe paste chip",lambda:chip(pane),35)
+              assert size==len(value), (size,len(value))
+              time.sleep(2.5)
+              assert chip(pane)==size and "STAGED" not in seen, "Staged chip did not remain unsubmitted"
+              log("STAGED control verified real unsubmitted chip of "+str(size)+" characters over 2.5 seconds.")
+              call(["terminal","send","--terminal",pane,"--enter"])
+              until("complete deliberately staged payload",lambda:"STAGED" in seen)
+              assert counts["STAGED"]==1,counts
+              log("STAGED control verified one explicit Enter sent the complete payload exactly once.")
+          try:
+              app=subprocess.Popen([str(electron),"--password-store=basic","--use-mock-keychain",str(repo),"--user-data-dir="+str(data),"--serve","--serve-json","--serve-port","0","--serve-pairing-address","127.0.0.1"],cwd=repo,env=env,stdout=hostlog,stderr=hostlog)
+              def ready():
+                  if app.poll() is not None: raise RuntimeError("headless host exited "+str(app.returncode))
+                  if (data/"orca-runtime.json").exists():
+                      try:return call(["status"],4)
+                      except Exception:pass
+              until("background host start",ready,90)
+              config="""const {RuntimeClient}=require('./src/cli/runtime/client.ts'); const c=new RuntimeClient(process.argv[1]); (async()=>{await c.call('settings.update',JSON.parse(process.argv[2]));const s=(await c.call('settings.get')).result.settings;if(s.agentDefaultSurface!=='terminal'||s.agentDefaultArgs?.['mistral-vibe']!=='--agent auto-approve --trust')throw Error('Missing terminal settings')})().catch(e=>{console.error(e.message);process.exitCode=1})"""
+              subprocess.run([cli[0],"--import","tsx","-e",config,str(data),json.dumps({k:settings[k] for k in ("agentDefaultSurface","agentDefaultArgs")})],cwd=repo,env=env,check=True)
+              call(["repo","add","--path",str(work)])
+              c=call(["terminal","create","--worktree","path:"+str(work),"--title","Synthetic coordinator"])
+              coord=pick(c,["handle","terminalHandle"],"term_")
+              rid=pick(call(["orchestration","run-create","--objective","Native Windows Vibe TUI validation","--from",coord]),["runId","id"],"run_")
+              assert coord and rid
+              scenario("initial",long_start,lambda:worker_handle)
+              scenario("followup",followup,lambda:worker_handle)
+              scenario("standalone",standalone,lambda:pane)
+              scenario("idle_mail",lambda:mail(pane,"standalone"),lambda:pane)
+              scenario("samepane",same,lambda:pane)
+              scenario("staged_chip_control",staged,lambda:pane)
+              scenario("draft_guard",lambda:mail(pane,"draft",protect_draft=True),lambda:pane)
+              scenario("active_idle_mail",active_mail,lambda:active_handle)
+          finally:
+              if app: app.terminate()
+              if app:
+                  try: app.wait(timeout=8)
+                  except subprocess.TimeoutExpired: app.kill()
+              server.shutdown()
+              log("RESULT "+json.dumps({"cases":states,"counts":counts,"model_errors":faults},sort_keys=True))
+              evidence=os.environ.get("GITHUB_STEP_SUMMARY")
+              if evidence: 
+                  with open(evidence,"a",encoding="utf-8") as f: f.write("\nTerminal scenarios\n\n"+json.dumps(states)+"\n")
+          if len(states)!=8 or faults or any(v!="passed" for v in states.values()):sys.exit(1)
