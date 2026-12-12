@@ -1,0 +1,251 @@
+name: Windows 11 Claude v3 projection migration
+on:
+  push:
+    branches: [verify-62274-claude-v3-final-ff3c778d61]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      PRODUCT_SHA: ff3c778d61cb6b001339990ecdb41b7cd5a05b69
+      PRODUCT_TREE: b0c12d898b01ebf6564c7373b4e8c15a0bc6c5ba
+    steps:
+      - name: Confirm native Windows edition and NTFS volume
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem
+          $volume = Get-Volume -DriveLetter $env:SystemDrive[0]
+          $os | Select-Object Caption, Version, BuildNumber, OSArchitecture, ProductType | Format-List
+          $volume | Select-Object DriveLetter, FileSystemType | Format-List
+          if ($os.ProductType -ne 1 -or ([int]$os.BuildNumber) -lt 22000 -or $os.Caption -notmatch 'Windows 11') { throw 'Windows 11 client required' }
+          if ($volume.FileSystemType -ne 'NTFS') { throw 'NTFS required' }
+          $root = Join-Path ([IO.Path]::GetPathRoot($env:SystemRoot)) ("OrcaLedgerValidation-" + $env:GITHUB_RUN_ID)
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          icacls $root /grant '*S-1-5-11:(OI)(CI)(RX)' | Out-Null
+          if ($LASTEXITCODE) { throw 'Failed to prepare disposable positive-control root' }
+          "LEDGER_FIXTURE=$root" >> $env:GITHUB_ENV
+          "VIBE_HOME=$(Join-Path $root 'system-fixture')" >> $env:GITHUB_ENV
+          "VIBE_TEST_DISABLE_KEYRING=1" >> $env:GITHUB_ENV
+          "VIBE_TOKEN_STORE=file" >> $env:GITHUB_ENV
+          "Windows: $($os.Caption), build $($os.BuildNumber), $($os.OSArchitecture), volume $($volume.FileSystemType)." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify the only validation diff and switch to the exact product tree
+        shell: pwsh
+        run: |
+          $parent = git rev-parse 'HEAD^'
+          if ($parent -ne $env:PRODUCT_SHA) { throw 'Unexpected product parent' }
+          $paths = @(git diff --name-status $parent HEAD)
+          $paths | Write-Output
+          if ($paths.Count -ne 1 -or $paths[0] -ne "A`t.github/workflows/verify-62274-claude-v3-migration.yml") { throw 'Validation ref must add only the workflow' }
+          git checkout --detach $env:PRODUCT_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $sha = git rev-parse HEAD
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($sha -ne $env:PRODUCT_SHA -or $tree -ne $env:PRODUCT_TREE) { throw 'Product identity mismatch' }
+          "Product commit $sha, tree $tree, validation commit $env:GITHUB_SHA."
+          "Product commit $sha, tree $tree, validation commit $env:GITHUB_SHA. The validation commit adds just this workflow." >> $env:GITHUB_STEP_SUMMARY
+      - uses: ./.github/actions/install-node-dependencies
+        id: dependencies
+        with:
+          native-runtime: node
+          cache-pnpm-store: 'false'
+          persist-native-cache: 'false'
+      - name: Build prior worker for a real source-cache upgrade
+        shell: pwsh
+        run: |
+          @'
+          const path=require('node:path'),esbuild=require(path.resolve('node_modules/esbuild'));
+          const common={format:'cjs',platform:'node',bundle:true,packages:'external'};
+          (async()=>{
+            await esbuild.build({...common,entryPoints:['src/main/usage/scan-worker/usage-scan-worker-entry.ts'],outfile:'out/main/usage-observed.cjs'});
+            const src=[
+              ['readClaudeUsageJson','./src/main/claude-usage/source-cache-compression'],
+              ['normalizeClaudeUsageSourceFiles','./src/main/claude-usage/persisted-projection-validation'],
+              ['hasClaudeUsageResumeProjection','./src/main/claude-usage/transcript-resume-projection'],
+              ['getUsageWorktreeFingerprint','./src/main/usage/worktree-attribution/usage-worktree-refs'],
+              ['vibeLedgerPath,openVibeLedger','./src/main/mistral-vibe-analytics/ledger-database'],
+              ['vibeUsageHash,vibeLiveUsageRoot','./src/main/mistral-vibe-analytics/live-usage-index'],
+              ['readUsageSourceCache','./src/main/usage/cache/usage-source-cache-file']
+            ].map(([names,f])=>'export {'+names+'} from '+JSON.stringify(f)+';').join('\n');
+            await esbuild.build({...common,stdin:{contents:src,resolveDir:process.cwd(),loader:'ts'},outfile:'out/main/usage-native-fixture-api.cjs'});
+          })().catch(err=>{console.error(err);process.exitCode=1});
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'build.cjs') -Encoding utf8NoBOM
+              git checkout --detach 822cfe7a78a752efbe1c3c1f58b2e32cc53fdcbb
+              if ($LASTEXITCODE) {exit $LASTEXITCODE}
+              if ((git rev-parse HEAD) -ne '822cfe7a78a752efbe1c3c1f58b2e32cc53fdcbb') {throw 'Wrong prior worker'}
+              node config/scripts/workspace-package-build/build-workspace-packages.mjs
+              if ($LASTEXITCODE) {exit $LASTEXITCODE}
+              node "$env:RUNNER_TEMP/build.cjs"
+              if ($LASTEXITCODE) {exit $LASTEXITCODE}
+              Copy-Item out/main/usage-observed.cjs out/main/claude-4899-base.cjs
+              'BASE_BUNDLE=out/main/claude-4899-base.cjs' >> $env:GITHUB_ENV
+              git checkout --detach $env:PRODUCT_SHA
+              if ($LASTEXITCODE) {exit $LASTEXITCODE}
+              if ((git rev-parse 'HEAD^{tree}') -ne $env:PRODUCT_TREE) {throw 'Failed to restore candidate tree'}
+      - name: Compile exact production worker
+        shell: pwsh
+        run: |
+          @'
+          const path=require('node:path'),esbuild=require(path.resolve('node_modules/esbuild'));
+          const common={format:'cjs',platform:'node',bundle:true,packages:'external'};
+          (async()=>{
+            await esbuild.build({...common,entryPoints:['src/main/usage/scan-worker/usage-scan-worker-entry.ts'],outfile:'out/main/usage-observed.cjs'});
+            const src=[
+              ['readClaudeUsageJson','./src/main/claude-usage/source-cache-compression'],
+              ['normalizeClaudeUsageSourceFiles','./src/main/claude-usage/persisted-projection-validation'],
+              ['hasClaudeUsageResumeProjection','./src/main/claude-usage/transcript-resume-projection'],
+              ['getUsageWorktreeFingerprint','./src/main/usage/worktree-attribution/usage-worktree-refs'],
+              ['vibeLedgerPath,openVibeLedger','./src/main/mistral-vibe-analytics/ledger-database'],
+              ['vibeUsageHash,vibeLiveUsageRoot','./src/main/mistral-vibe-analytics/live-usage-index'],
+              ['readUsageSourceCache','./src/main/usage/cache/usage-source-cache-file']
+            ].map(([names,f])=>'export {'+names+'} from '+JSON.stringify(f)+';').join('\n');
+            await esbuild.build({...common,stdin:{contents:src,resolveDir:process.cwd(),loader:'ts'},outfile:'out/main/usage-native-fixture-api.cjs'});
+          })().catch(err=>{console.error(err);process.exitCode=1});
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'build.cjs') -Encoding utf8NoBOM
+          node config/scripts/workspace-package-build/build-workspace-packages.mjs
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          node "$env:RUNNER_TEMP/build.cjs"
+      - name: Exercise native junction loss and return through the compiled worker
+        shell: pwsh
+        run: |
+          @'
+          const fs=require('node:fs'),fsp=require('node:fs/promises'),p=require('node:path');
+          const {workerData,parentPort}=require('node:worker_threads');
+          let listings={},touched={},gated=null;
+          const check=file=>{const r=p.relative(workerData.profile,p.resolve(String(file)));if(r==='..'||r.startsWith('..'+p.sep)||p.isAbsolute(r))throw Error('Enumeration outside synthetic profile: '+file)};
+          for(const obj of [fs,fsp])for(const name of ['readdir','readdirSync','opendir','opendirSync']){
+            const original=obj[name];if(!original)continue;
+            obj[name]=function(file,...args){
+              check(file);file=String(file);listings[file]=(listings[file]||0)+1;
+              const answer=original.call(this,file,...args);
+              if(obj===fsp&&name==='readdir'&&workerData.barrier&&file===workerData.barrier.dir){
+                return answer.catch(async error=>{
+                  if(!gated&&['EPERM','EACCES'].includes(error.code)&&fs.existsSync(workerData.barrier.signal+'.ready')){
+                    gated=error.code;fs.writeFileSync(workerData.barrier.signal+'.restore','1');
+                    for(let n=0;!fs.existsSync(workerData.barrier.signal+'.done');n++){if(n>800)throw Error('Restore timed out');await new Promise(r=>setTimeout(r,25))}
+                  }
+                  throw error;
+                });
+              }
+              return answer;
+            };
+          }
+          const stat=fsp.stat;fsp.stat=function(file,...args){if(workerData.barrier&&String(file)===workerData.barrier.dir)touched[file]=(touched[file]||0)+1;return stat.call(this,file,...args)};
+          let transcriptOpens={},worktreeRealpaths=0;
+          const open=fsp.open;fsp.open=function(file,...args){if(String(file).endsWith('.jsonl')&&String(file).includes(p.join('.claude','projects'))){const name=p.basename(file);transcriptOpens[name]=(transcriptOpens[name]||0)+1}return open.call(this,file,...args)};
+          const realpath=fsp.realpath;fsp.realpath=function(file,...args){if(['alias','old','new','ordinary','historic','child'].includes(p.basename(String(file))))worktreeRealpaths++;return realpath.call(this,file,...args)};
+          const send=parentPort.postMessage.bind(parentPort);
+          parentPort.postMessage=r=>send('ok' in r?{...r,listings,touched,gated,transcriptOpens,worktreeRealpaths}:r);
+          parentPort.on('message',()=>{listings={};touched={};gated=null;transcriptOpens={};worktreeRealpaths=0});
+          require(workerData.bundle);
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'worker-observer.cjs') -Encoding utf8NoBOM
+          @'
+          const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'),assert=require('node:assert/strict');
+          const {Worker}=require('node:worker_threads');
+          const api=require(path.resolve('out/main/usage-native-fixture-api.cjs'));
+          const root=fs.mkdtempSync(path.join(process.env.LEDGER_FIXTURE,'usage-validation-'));
+          const workers=new Set(),probes=new Set();let fail=0;
+          const json=(f,v)=>fs.writeFileSync(f,JSON.stringify(v)),mkdir=(...p)=>{const dir=path.join(...p);fs.mkdirSync(dir,{recursive:true});return dir};
+          const read=f=>JSON.parse(fs.readFileSync(f,'utf8'));
+          const ref=(p,id)=>({path:p,repoId:'repo',worktreeId:id,displayName:id});
+          const fingerprint=refs=>api.getUsageWorktreeFingerprint(new Map([['repo',refs]]));
+          const wait=ms=>new Promise(r=>setTimeout(r,ms));
+          async function run(name,fn){try{await fn();console.log('PASS',name)}catch(e){fail++;console.error('FAIL',name,e.stack)}}
+          function client(profile,barrier){
+            for(const key of ['HOME','USERPROFILE','APPDATA','LOCALAPPDATA','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME','ORCA_USER_DATA_PATH','ORCA_DEV_USER_DATA_PATH','ORCA_USER_DATA_DIR','CLAUDE_CONFIG_DIR','CODEX_HOME','VIBE_HOME','GROK_HOME'])process.env[key]=profile;
+            for(const key of Object.keys(process.env))if(/API_KEY|AUTH_TOKEN|ORCA_DATA_ACCOUNT/.test(key))delete process.env[key];
+            const worker=new Worker(path.join(__dirname,'worker-observer.cjs'),{workerData:{profile,barrier,bundle:path.resolve(process.env.FIXTURE_BUNDLE || 'out/main/usage-observed.cjs')},env:{...process.env,ORCA_BACKGROUND_LAUNCH:'1',TZ:'UTC'}});
+            workers.add(worker);let id=0;const pending=new Map();
+            worker.on('message',r=>{if('ok' in r){pending.get(r.id)?.(r);pending.delete(r.id)}});
+            worker.on('error',error=>{for(const resolve of pending.values())resolve({ok:false,error:String(error)})});
+            return {close:()=>worker.terminate(),ask:async body=>{
+              const key=++id;let timeout;const r=await new Promise((resolve,reject)=>{pending.set(key,resolve);timeout=setTimeout(()=>reject(Error('worker request timeout')),50000);worker.postMessage({...body,id:key})}).finally(()=>clearTimeout(timeout));
+              assert.equal(r.ok,true,r.error);return r
+            }};
+          }
+          const junction=(link,target)=>fs.symlinkSync(target,link,process.platform==='win32'?'junction':'dir');
+          const profile=mkdir(root,'profile with spaces'),dir=mkdir(profile,'.claude','projects','synthetic');
+          const target=mkdir(profile,'canonical'),other=mkdir(profile,'other'),wt=path.join(profile,'wt'),twin=path.join(profile,'twin');
+          junction(wt,target);junction(twin,target);
+          const refs=[ref(wt,'wt'),ref(twin,'twin'),ref(other,'other')],old=process.env.BASE_BUNDLE;
+          assert.ok(old,'an authentic old compiled worker is required');
+          const leaf=path.join(wt,'absent descendant');
+          const now=(day)=>'2026-01-'+day+'T12:00:00Z';
+          const file=(f)=>path.join(dir,f+'.jsonl');
+          const row=(s,k,cwd,n,day='14',pad=0)=>JSON.stringify({type:'assistant',sessionId:s,timestamp:now(day),cwd,requestId:k,message:{id:k,model:'claude-sonnet-4-6',usage:{input_tokens:n,output_tokens:n/2,cache_read_input_tokens:n/4,cache_creation_input_tokens:n/4,cache_creation:{ephemeral_1h_input_tokens:n/8}}},filler:'q'.repeat(pad)})+'\n';
+          const write=(f,text)=>fs.writeFileSync(file(f),text);
+          let c;async function restart(bundle){if(c)await c.close();if(bundle)process.env.FIXTURE_BUNDLE=bundle;else delete process.env.FIXTURE_BUNDLE;c=client(profile)}
+          const scan=(name='sources.json',rows=refs)=>c.ask({operation:'scan',providerId:'claude',profileDirs:[],worktrees:rows,sourceCache:{path:path.join(profile,name),schemaVersion:7,worktreeFingerprint:fingerprint(rows)}});
+          const owner=id=>id??'-';
+          const additive=(map,key,n)=>map[key]=(map[key]||0)+n;
+          const grouped=(items)=>{const sessions={},days={},owners={};for(const [session,day,id,n] of items){const who=owner(id);additive(sessions,session+'|'+who,n);additive(days,day+'|'+who,n);additive(owners,session,n)}return {sessions,days,owners}};
+          function check(label,result,events,warm=false){
+           const sessions={},days={},owners={};let good=true;
+           for(const s of result.value.sessions){
+             assert.ok(!(s.sessionId in owners));owners[s.sessionId]=s.totalInputTokens;const [first]=s.locationBreakdown;good&&=s.primaryWorktreeId===first.worktreeId;
+             for(const l of s.locationBreakdown){const key=s.sessionId+'|'+owner(l.worktreeId);additive(sessions,key,l.inputTokens);for(const [token,ratio] of [['outputTokens',2],['cacheReadTokens',4],['cacheWriteTokens',4],['cacheWrite1hTokens',8]])good&&=l[token]===l.inputTokens/ratio}
+             for(const [token,ratio] of [['totalOutputTokens',2],['totalCacheReadTokens',4],['totalCacheWriteTokens',4],['totalCacheWrite1hTokens',8]])good&&=s[token]===s.totalInputTokens/ratio;
+           }
+           for(const d of result.value.dailyAggregates){const key=d.day.slice(8)+'|'+owner(d.worktreeId);additive(days,key,d.inputTokens);for(const [token,ratio] of [['outputTokens',2],['cacheReadTokens',4],['cacheWriteTokens',4],['cacheWrite1hTokens',8]])good&&=d[token]===d.inputTokens/ratio}
+           try{assert.deepEqual({sessions,days,owners},grouped(events));assert.ok(good);assert.equal(result.value.sessions.reduce((n,s)=>n+s.turnCount,0),events.length);assert.equal(result.value.dailyAggregates.reduce((n,d)=>n+d.turnCount,0),events.length);if(warm)assert.deepEqual(result.transcriptOpens,{});console.log('PASS',label)}catch(error){fail++;console.error('FAIL',label,error.message)}
+           console.log('EVIDENCE',label,JSON.stringify({sessions,days,owners,opens:result.transcriptOpens,good}));
+          }
+          async function auditSidecar(label,name,version,expectedCount){
+           const {parsed,verified}=await api.readClaudeUsageJson(path.join(profile,name),'claude-usage-sources-v1');
+           assert.equal(verified,true);assert.equal(parsed.schemaVersion,7);assert.equal(parsed.sources.length,expectedCount);
+           const normalized=api.normalizeClaudeUsageSourceFiles(parsed.sources,new WeakSet(parsed.sources));
+           assert.equal(normalized.invalidated,false);assert.equal(normalized.processedFiles.length,expectedCount);
+           const checkpoints=normalized.processedFiles.filter(f=>f.parseResumeState);
+           assert.equal(checkpoints.length,1);assert.ok(checkpoints.every(f=>api.hasClaudeUsageResumeProjection(f)));
+           assert.ok(normalized.processedFiles.every(f=>f.projectionVersion===version));console.log('PASS',label);
+           console.log('EVIDENCE',label,JSON.stringify({verified,version,files:expectedCount,validCheckpoints:checkpoints.length}));
+          }
+          const ev=(s,day,id,n)=>[s,day,id,n];
+          (async()=>{
+           write('history',row('history','h',wt,64));
+           write('mixed',row('mixed','m1',wt,80,'14',14500)+row('mixed','m2',leaf,40)+row('mixed','m3',path.join(wt,'other missing'),16,'15')+row('mixed','m4',target,8,'15'));
+           write('small',row('small','s1',wt,48)+row('small','s2',leaf,24)+row('small','s3',path.join(wt,'other missing'),8));
+           write('ordinary',row('plain','o',other,32));
+           const rows=(good,missing,physical='twin',hst=good)=>[ev('history','14',hst,64),ev('mixed','14',good,80),ev('mixed','14',missing,40),ev('mixed','15',missing,16),ev('mixed','15',physical,8),ev('small','14',good,48),ev('small','14',missing,24),ev('small','14',missing,8),ev('plain','14','other',32)];
+           await restart(old);check('previous worker live seed',await scan(),rows('twin',null));
+           fs.unlinkSync(wt);write('offline',row('offline','off',wt,96));const off=(who)=>ev('offline','14',who,96);
+           await restart(old);check('v3 verified old owner and unowned row during loss',await scan(),[...rows('twin',null),off(null)]);
+           await auditSidecar('signed authentic previous worker sidecar and checkpoint','sources.json',3,5);
+           for(const name of ['removed','renamed','changed','append'])fs.copyFileSync(path.join(profile,'sources.json'),path.join(profile,name+'.json'));
+           await restart();check('upgrade preserves known and repairs unowned mixed locations',await scan(),[...rows('twin','wt'),off('wt')]);
+           await auditSidecar('signed upgraded sidecar and remapped checkpoint','sources.json',4,5);
+           await restart();check('upgraded warm restart',await scan(),[...rows('twin','wt'),off('wt')],true);
+           check('cold offline lacks canonical history',await scan('no-history.json'),[...rows('wt','wt'),off('wt')]);
+           const removed=refs.filter(r=>r.worktreeId!=='twin');
+           check('removed valid owner is not resurrected',await scan('removed.json',removed),[...rows('wt','wt','wt'),off('wt')]);
+           const replace=[ref(wt,'wt'),ref(other,'twin'),ref(target,'re-registered'),ref(other,'other')];
+           check('same ID at different registration does not inherit old ownership',await scan('renamed.json',replace),[...rows('wt','wt','re-registered'),off('wt')]);
+           write('history',row('new-history','new',other,112));await restart();
+           const changed=rows('twin','wt').filter(e=>e[0]!=='history');changed.push(ev('new-history','14','other',112),off('wt'));
+           check('rewritten source is reprojected while unchanged peers retain ownership',await scan('changed.json'),changed);
+           write('history',row('history','h',wt,64));junction(wt,target);await restart();
+           const back=[...rows('twin','wt'),off('twin')];check('return resolves canonical tie',await scan(),back);check('cold online agrees with returned target',await scan('fresh.json'),back);
+           fs.appendFileSync(file('mixed'),row('mixed','m2',leaf,80)+row('mixed','a',other,32,'15'));await restart();
+           const appended=back.map(e=>e[0]==='mixed'&&e[3]===40?[e[0],e[1],e[2],80]:e);appended.push(ev('mixed','15','other',32));
+           check('checkpoint append corrects migrated dedupe key',await scan(),appended);check('cold after append',await scan('full.json'),appended);
+           await restart();check('final warm restart',await scan(),appended,true);
+
+           for(const name of fs.readdirSync(dir))fs.unlinkSync(path.join(dir,name));
+           write('resume',row('res','r1',wt,64,'14',14500)+row('res','r2',leaf,40)+row('res','r3',path.join(wt,'lost'),24));
+           await restart(old);check('previous worker writes large mixed projection',await scan('checkpoint.json'),[ev('res','14','twin',64),ev('res','14',null,40),ev('res','14',null,24)]);
+           fs.unlinkSync(wt);await restart();check('migrate coalescing checkpoint groups while offline',await scan('checkpoint.json'),[ev('res','14','twin',64),ev('res','14','wt',40),ev('res','14','wt',24)]);
+           fs.appendFileSync(file('resume'),row('res','r2',leaf,80)+row('res','r3',path.join(wt,'lost'),48)+row('res','r4',other,32,'15'));
+           await restart();const resumed=[ev('res','14','twin',64),ev('res','14','wt',80),ev('res','14','wt',48),ev('res','15','other',32)];
+           check('append uses upgraded checkpoint routes while alias is still offline',await scan('checkpoint.json'),resumed);
+           await auditSidecar('corrected checkpoint verifies after offline append','checkpoint.json',4,1);
+           await restart();check('warm after coalesced checkpoint corrections',await scan('checkpoint.json'),resumed,true);
+          })().catch(error=>{fail++;console.error(error.stack)}).finally(async()=>{for(const w of workers)await w.terminate();fs.rmSync(root,{recursive:true,force:true});if(fail)process.exitCode=1});
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'cases.cjs') -Encoding utf8NoBOM
+          node "$env:RUNNER_TEMP/cases.cjs"
