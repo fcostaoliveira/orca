@@ -1,0 +1,108 @@
+name: Windows 11 Vibe 3.2.2 supervised worker and archived transcript
+on:
+  push:
+    branches: [verify-62274-chat-c47569ff-win11]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+    steps:
+      - name: Confirm Windows 11 client
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $os | Select-Object Caption, Version, BuildNumber, OSArchitecture, ProductType | Format-List
+          if ($os.ProductType -ne 1 -or $os.BuildNumber -as [int] -lt 22000 -or $os.Caption -notmatch 'Windows 11') { throw 'Windows 11 client required' }
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm workflow-only change and check out the requested product
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = 'c47569ff40e3cbedfb38431a1d287e558d32567c'
+          $tree = '7f75b33100f6711d85fcd04008beddad91aac9b5'
+          $parent = git rev-parse 'HEAD^'
+          if ($parent -ne $expected) { throw 'Unexpected validation parent' }
+          $paths = @(git diff --name-status $parent HEAD)
+          $paths | Write-Output
+          if ($paths.Count -ne 1 -or $paths[0] -ne "A`t.github/workflows/verify-62274-win11-chat.yml") { throw 'Unexpected validation delta' }
+          git checkout --detach $expected
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $actual = git rev-parse HEAD
+          $actualTree = git rev-parse 'HEAD^{tree}'
+          if ($actual -ne $expected -or $actualTree -ne $tree) { throw 'Product identity mismatch' }
+          "Product commit $actual, tree $actualTree, validation commit $env:GITHUB_SHA."
+          $fixture = Join-Path $env:RUNNER_TEMP 'pinned-supervised-journey.py'
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/fcostaoliveira/orca/28f51f560f6bd8582fef1720e2216711145204d8/.github/verify-48436/journey.py' -OutFile $fixture
+          $digest = (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -ne '84778c7056722b879bf0ce07f5953f1b3a26ed4c56ff1226f75cb95f32771645') { throw 'Unexpected original journey contents' }
+          "Prior journey SHA-256 $digest."
+          "ORCA_FORK_JOURNEY_FILE=$fixture" >> $env:GITHUB_ENV
+          "Product commit $actual. Validation adds one workflow. Original journey SHA-256 $digest." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          architecture: x64
+      - name: Install and verify actual Vibe distribution
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check mistral-vibe==3.2.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -c "import platform,sys; print(platform.machine(), sys.version)"
+          python -c "from importlib.metadata import version; v=version('mistral-vibe'); print('Installed mistral-vibe', v); assert v=='3.2.2'"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          vibe --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          (Get-Command vibe-app-server).Source
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: electron
+          cache-pnpm-store: 'false'
+      - name: Build PR host and CLI
+        shell: pwsh
+        run: |
+          if (!(Test-Path node_modules/electron/dist/electron.exe)) { node node_modules/electron/install.js; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
+          pnpm run build:cli
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm run build:electron-vite
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Run supervised Chat journey
+        shell: python
+        run: |
+          import json, os, re, runpy
+          from pathlib import Path
+          journey = Path(os.environ["ORCA_FORK_JOURNEY_FILE"])
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          for name in list(os.environ):
+              if name.startswith(("GH_", "GITHUB_", "ACTIONS_", "AWS_", "AZURE_", "OPENAI_", "ANTHROPIC_", "MISTRAL_", "CODEX_", "SSH_")) or re.search(r"(?:TOKEN|PASSWORD|SECRET|API_KEY)$", name, re.I):
+                  del os.environ[name]
+          result = runpy.run_path(str(journey), run_name="__main__")
+          out, word = result["out"], result["word"]
+          messages = out["transcript"]["messages"]
+          assert out["archived"] and out["source"] == "transcript"
+          assert out["dispatchId"] == result["did"] and out["provider"] == "mistral-vibe"
+          assert result["steps"] == ["ask", "done"] and word in json.dumps(messages)
+          assistant_text = [
+              b.get("text", "") for m in messages if m.get("role") == "assistant"
+              for b in m.get("blocks", []) if b.get("type") == "text"
+          ]
+          finding = {"archived": out["archived"], "source": out["source"], "provider": out["provider"],
+                     "same_dispatch": True, "message_count": len(messages), "returned_word": True,
+                     "exact_source": out.get("sourceExact"), "content_complete": out.get("contentComplete"),
+                     "final_model_phrase_in_assistant_text": any("Verified " + word in s for s in assistant_text)}
+          print("Archived receipt:", json.dumps(finding, sort_keys=True))
+          with summary.open("a", encoding="utf-8") as f:
+              f.write("Real Vibe 3.2.2 used a loopback model. The coordinator received the worker reply, released the worker and read its archived transcript.\n")
+              f.write(json.dumps(finding, sort_keys=True) + "\n")
+      - name: Verify tracked product files after the journey
+        if: always()
+        shell: pwsh
+        run: |
+          git diff --exit-code HEAD --
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
