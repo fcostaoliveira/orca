@@ -1,0 +1,240 @@
+name: Vibe History UNC and linked terminal catalog
+on:
+  push:
+    branches: [verify-62274-launch-dcd8375c31]
+permissions:
+  contents: read
+jobs:
+  read:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-11-arm
+            label: Windows 11 ARM64 native NTFS
+            mode: native
+          - os: windows-2022
+            label: Windows Server 2022 x64 to real Ubuntu WSL1 UNC
+            mode: wsl
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm workflow overlay and switch to product
+        shell: pwsh
+        run: |
+          $sha = 'dcd8375c31e3a3ee5db8231fa492fa26878ea976'
+          $tree = '95b5e876b6c9b15c08aeb04fa6a28391f05eaa10'
+          if ((git rev-parse 'HEAD^') -ne $sha) { throw 'Incorrect parent revision' }
+          $delta = @(git diff --name-status $sha HEAD)
+          if ($delta.Count -ne 1 -or $delta[0] -ne "A`t.github/workflows/verify-62274-launch-dcd8375c.yml") { throw 'Invalid overlay' }
+          Write-Host "EVIDENCE overlay $env:GITHUB_SHA $delta"
+          git checkout --detach $sha
+          if ($LASTEXITCODE -or (git rev-parse HEAD) -ne $sha -or (git rev-parse 'HEAD^{tree}') -ne $tree -or (git status --porcelain)) { throw 'Incorrect product worktree' }
+          Write-Host "EVIDENCE product $sha tree $tree"
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "EVIDENCE OS $($os.Caption) $($os.Version), build $($os.BuildNumber), $($os.OSArchitecture), product type $($os.ProductType)"
+          if ('${{ matrix.mode }}' -eq 'native' -and ($os.ProductType -ne 1 -or $os.Caption -notmatch 'Windows 11' -or $env:RUNNER_ARCH -ne 'ARM64')) { throw 'Needs Windows 11 ARM64 client' }
+      - name: Allocate isolated test profile
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'Orca synthetic review profile'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          "ORCA_USER_DATA_PATH=$(Join-Path $root 'orca')" >> $env:GITHUB_ENV
+          "VIBE_HOME=$(Join-Path $root 'vibe')" >> $env:GITHUB_ENV
+          "REVIEW_SYNTHETIC_HOME=$root" >> $env:GITHUB_ENV
+          "VIBE_TEST_DISABLE_KEYRING=1" >> $env:GITHUB_ENV
+      - name: Provision a private WSL1 Ubuntu distro on the repository-supported hosted runner
+        if: matrix.mode == 'wsl'
+        shell: pwsh
+        run: |
+          $feature = Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux
+          Write-Host "EVIDENCE WSL feature $($feature.State)"
+          if ($feature.State -ne 'Enabled') { throw 'The available runner lacks the WSL feature' }
+          $archive = Join-Path $env:RUNNER_TEMP 'pinned-ubuntu-24.04.4.wsl'
+          $target = Join-Path $env:RUNNER_TEMP 'orca-pinned-distro'
+          $url = 'https://releases.ubuntu.com/24.04.4/ubuntu-24.04.4-wsl-amd64.wsl'
+          curl.exe --fail --silent --show-error --location --retry 2 $url --output $archive
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '9b2f7730dc68227dd04a9f3e5eab86ad85caf556b8606ad94f1f29ff5c4fd3f5') { throw 'Ubuntu rootfs hash differs from product setup-wsl-test-runtime' }
+          wsl.exe --import OrcaLaunchAudit $target $archive --version 1
+          if ($LASTEXITCODE) { throw "WSL1 guest could not be imported: $LASTEXITCODE" }
+          wsl.exe --distribution OrcaLaunchAudit --exec /usr/bin/true
+          if ($LASTEXITCODE) { throw 'Guest could not start' }
+          wsl.exe --list --verbose
+          if ($LASTEXITCODE) { throw 'Guest enumeration failed' }
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: none
+          cache-pnpm-store: 'false'
+          cache-pnpm-verification: 'false'
+      - name: Compile pinned product modules and background filesystem helper
+        shell: pwsh
+        run: |
+          node config/scripts/workspace-package-build/build-workspace-packages.mjs
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          pnpm exec esbuild src/main/mistral-vibe/vibe-terminal-catalog-command.ts src/main/mistral-vibe/vibe-history-source.ts src/main/mistral-vibe/vibe-legacy-history.ts src/main/native-chat/transcript-filesystem/process/wsl-transcript-fs-process-entry.ts src/shared/shell/wsl/wsl-login-shell-command.ts --bundle --platform=node --packages=external --format=cjs '--entry-names=[name]' --outdir=out/launch-audit
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          $os=Get-CimInstance Win32_OperatingSystem
+          $drive=[IO.Path]::GetPathRoot($env:RUNNER_TEMP)[0]
+          $fs=(Get-Volume -DriveLetter $drive).FileSystem
+          Write-Host "EVIDENCE runtime $($os.Caption) $($os.Version) $($os.OSArchitecture) temp filesystem $fs Node $(node -v)"
+          if ($fs -ne 'NTFS') {throw 'Expected NTFS native test volume'}
+      - name: Resolve and execute NTFS catalog siblings
+        if: matrix.mode == 'native'
+        shell: pwsh
+        run: |
+          @'
+          const assert = require('node:assert/strict')
+          const fs = require('node:fs/promises')
+          const p = require('node:path')
+          const {execFileSync} = require('node:child_process')
+          const {resolveVibeTerminalCatalogCommand} = require(p.resolve('out/launch-audit/vibe-terminal-catalog-command.js'))
+          const run = file => execFileSync(file, [], {encoding:'utf8', windowsHide:true}).trim()
+          async function main(){
+            assert.equal(process.platform,'win32')
+            const root=await fs.mkdtemp(p.join(process.env.RUNNER_TEMP,'NTFS-launch-'))
+            const cwd=p.join(root,'project directory'),link=p.join(cwd,'selected bin'),target=p.join(root,'target bin'),decoy=p.join(root,'unrelated bin')
+            const term=dir=>p.join(dir,'vibe.exe'), server=dir=>p.join(dir,'vibe-app-server.exe')
+            const system=p.join(process.env.SystemRoot,'System32'),hostname=p.join(system,'hostname.exe'),whoami=p.join(system,'whoami.exe')
+            try {
+              for(const dir of [link,target,decoy]) await fs.mkdir(dir,{recursive:true})
+              await fs.copyFile(hostname,term(target))
+              await fs.copyFile(hostname,server(target))
+              await fs.copyFile(whoami,server(decoy))
+              try { await fs.symlink(term(target),term(link),'file') }
+              catch(e){if(e.code!=='EPERM'&&e.code!=='EACCES')throw e;console.log('EVIDENCE native symlink unsupported: '+e.code);return}
+              assert((await fs.lstat(term(link))).isSymbolicLink())
+              assert.equal((await fs.realpath(term(link))).toLowerCase(),term(target).toLowerCase())
+              const accountEnv={Path:['selected bin',decoy].join(';'),PATHEXT:'.EXE',VIBE_HOME:p.join(root,'synthetic profile')}
+              const lookup=override=>resolveVibeTerminalCatalogCommand({cwd,accountEnv,override,shell:'powershell'})
+              for(const override of [undefined,"& '.\\selected bin\\vibe.exe'"]){
+                const picked=await lookup(override)
+                assert.equal(picked.command.toLowerCase(),server(target).toLowerCase())
+                assert.equal(run(picked.command),run(hostname))
+                assert.deepEqual(picked.env,accountEnv)
+                console.log('EVIDENCE native target-side server selected and executed; '+(override?'quoted relative override':'cwd-relative PATH')+'; synthetic profile preserved')
+              }
+              await fs.copyFile(whoami,server(link))
+              const preferred=await lookup()
+              assert.equal(preferred.command.toLowerCase(),server(link).toLowerCase())
+              assert.equal(run(preferred.command),run(whoami))
+              console.log('EVIDENCE native link-side server preferred and executed with both siblings present')
+              await fs.unlink(server(link));await fs.unlink(server(target))
+              await assert.rejects(lookup(),{code:'agent_unconfigured'})
+              console.log('EVIDENCE unrelated PATH server rejected when both siblings absent')
+            }finally{await fs.rm(root,{force:true,recursive:true})}
+          }
+          main().catch(e=>{console.error(e);process.exitCode=1})
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'native.cjs') -Encoding utf8NoBOM
+          node (Join-Path $env:RUNNER_TEMP native.cjs)
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+      - name: Read the same real guest History session through both raw UNC spellings
+        if: matrix.mode == 'wsl'
+        shell: pwsh
+        run: |
+          @'
+          const fs=require('node:fs/promises'),p=require('node:path'),assert=require('node:assert/strict')
+          const {execFileSync,spawn}=require('node:child_process')
+          const out=entry=>require(p.resolve('out/launch-audit/'+entry+'.js'))
+          const distro='OrcaLaunchAudit'
+          const {buildWslExecArgs}=out('wsl-login-shell-command')
+          const call=(args,input)=>execFileSync('wsl.exe',buildWslExecArgs(distro,args),{input,encoding:'utf8',windowsHide:true,timeout:30000}).trim()
+          const id='874131ee-0c1a-4a2d-b9a8-6051c320c667'
+          async function main(){
+            assert.equal(process.platform,'win32')
+            const root=call(['/usr/bin/mktemp','-d','/tmp/orca-launch-XXXXXXXX'])
+            assert.match(root,/^\/tmp\/orca-launch-[a-zA-Z0-9]+$/)
+            const keep=spawn('wsl.exe',buildWslExecArgs(distro,['/usr/bin/sleep','300']),{windowsHide:true,stdio:'ignore'})
+            try{
+              const cwd=root+"/project with 'quote'",home=root+'/home',dir=home+'/.vibe/logs/session/session_20261212_152500_'+id.slice(0,8),bin=root+'/bin'
+              call(['/usr/bin/mkdir','-p',cwd,dir,bin])
+              const meta={session_id:id,start_time:'2026-12-12T15:25:00Z',end_time:'2026-12-12T15:26:00Z',total_messages:1,environment:{working_directory:cwd}}
+              const write=(file,data)=>call(['/bin/sh','-c','cat > "$1"','fixture',file],data)
+              write(dir+'/meta.json',JSON.stringify(meta))
+              write(dir+'/messages.jsonl',JSON.stringify({role:'user',content:'Synthetic WSL History proof'})+'\n')
+              write(bin+'/vibe',"#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\"\n")
+              call(['/bin/chmod','700',bin+'/vibe'])
+              const facts={distro,root,cwd,home,bin,sessionId:id,rows:[]}
+              console.log('EVIDENCE guest '+call(['/bin/cat','/etc/os-release']).split('\n').find(line=>line.startsWith('PRETTY_NAME='))+' '+call(['/bin/uname','-srmo']))
+              const source=out('vibe-legacy-history')
+              const gateRoots=out('vibe-history-source').VIBE_HISTORY_SOURCE
+              for(const host of ['wsl.localhost','wsl$']){
+                const prefix='\\\\'+host+'\\'+distro
+                const unc=linux=>p.win32.join(prefix,...linux.split('/').filter(Boolean))
+                const filePath=unc(dir+'/meta.json')
+                const roots=gateRoots.rootDirs({mistralVibeSessionDirs:[],mistralVibeLegacyPrefixes:{}},[unc(home)])
+                assert(roots.includes(unc(home+'/.vibe/logs/session')))
+                assert.equal(JSON.parse(await fs.readFile(filePath,'utf8')).session_id,id)
+                const st=await fs.stat(filePath)
+                const row=await source.scanVibeLegacyHistory({path:filePath,mtimeMs:st.mtimeMs,modifiedAt:st.mtime.toISOString(),sizeBytes:st.size},'win32')
+                assert(row)
+                assert.equal(row.agent,'mistral-vibe');assert.equal(row.sessionId,id);assert.equal(row.cwd,cwd);assert.equal(row.messageCount,1);assert.equal(row.filePath,filePath)
+                facts.rows.push(row)
+                console.log('EVIDENCE '+host+' guest-backed source and production History parser yielded filePath, cwd, UUID and one turn')
+              }
+              await fs.writeFile(p.join(process.env.RUNNER_TEMP,'guest-rows.json'),JSON.stringify(facts))
+            }finally{keep.kill()}
+          }
+          main().then(()=>process.exit(0)).catch(e=>{console.error(e);process.exit(1)})
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'guest.cjs') -Encoding utf8NoBOM
+          node (Join-Path $env:RUNNER_TEMP guest.cjs)
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+      - name: Verify Copy and resume on real guest source rows
+        if: matrix.mode == 'wsl'
+        shell: pwsh
+        run: |
+          @'
+          import { it, expect, vi } from 'vitest'
+          import { readFileSync } from 'node:fs'
+          import { execFileSync } from 'node:child_process'
+          import { join } from 'node:path'
+          import { aiVaultSessionRowResumeGating } from '@/components/right-sidebar/ai-vault/session-actions/ai-vault-session-resume'
+          import { buildAiVaultResumeCopyCommandForWorktree, buildAiVaultResumeStartupForWorktree } from './ai-vault-resume-command'
+          import { resolveAiVaultSessionLaunchTarget } from '@/components/right-sidebar/ai-vault/session-actions/ai-vault-session-launch-target'
+          import { buildWslExecArgs } from '../../../../../../shared/shell/wsl/wsl-login-shell-command'
+          import { folderWorkspaceKey } from '../../../../../../shared/workspace/identity/workspace-scope'
+          vi.mock('@/lib/workspace/creation/new-workspace',()=>({CLIENT_PLATFORM:process.platform}))
+          it('gates clipboard generation and targets the ordinary WSL terminal on the guest source paths',async()=>{
+            expect(process.platform).toBe('win32')
+            const f=JSON.parse(readFileSync(join(process.env.RUNNER_TEMP,'guest-rows.json'),'utf8'))
+            expect(f.rows).toHaveLength(2)
+            const workspace=folderWorkspaceKey('scratch')
+            const state=(shell,distro)=>({
+              activeRepoId:null,activeWorktreeId:workspace,projects:[],repos:[],worktreesByRepo:{},projectGroups:[{id:'group',parentGroupId:null}],
+              folderWorkspaces:[{id:'scratch',projectGroupId:'group',name:'scratch',folderPath:process.env.RUNNER_TEMP,linkedTask:null,comment:'',isArchived:false,isUnread:false}],
+              settings:{terminalWindowsShell:shell,terminalWindowsWslDistro:distro}
+            })
+            let prepares=0
+            vi.stubGlobal('window',{api:{aiVault:{prepareSessionResume:async()=>{prepares++;throw Error('unexpected IPC')}}}})
+            try {
+              for(const [index,session] of f.rows.entries()){
+                const spelling=index?'wsl$':'wsl.localhost'
+                const own=state('wsl.exe',f.distro)
+                const target=s=>resolveAiVaultSessionLaunchTarget({sessionFilePath:session.filePath,sessionExecutionHostId:session.executionHostId,activeWorktreeId:workspace,targetState:s})
+                expect(target(own)).toEqual({status:'ready',worktreeId:workspace})
+                expect(target(state('wsl.exe','OtherAuditDistro')).status).toBe('unsupported')
+                expect(target(state('powershell.exe',null)).status).toBe('unsupported')
+                expect(aiVaultSessionRowResumeGating(session,{blocked:false})).toEqual({resumeDisabled:false,canCopyResumeCommand:false})
+                await expect(buildAiVaultResumeCopyCommandForWorktree({state:own,worktreeId:workspace,session})).rejects.toThrow('could not identify the Vibe account')
+                expect(prepares).toBe(0)
+                const startup=buildAiVaultResumeStartupForWorktree({state:own,worktreeId:workspace,session})
+                expect(startup.cwd).toBe(f.cwd)
+                const argv=['/usr/bin/env','-i','HOME='+f.home,'VIBE_HOME='+f.home+'/.vibe','PATH='+f.bin+':/usr/bin:/bin','/bin/sh','-c','cd "$1" && exec /bin/sh -c "$2"','fixture',startup.cwd,startup.command]
+                const text=execFileSync('wsl.exe',buildWslExecArgs(f.distro,argv),{encoding:'utf8',windowsHide:true,timeout:20000})
+                expect(text.trim().split(/\r?\n/)).toEqual([f.cwd,'--resume',f.sessionId])
+                console.log('EVIDENCE '+spelling+' Copy unavailable, direct builder refused with zero IPC calls; ordinary same-distro target ready, different and native targets refused; product startup command carried exact cwd and --resume UUID into guest recorder')
+              }
+            }finally{vi.unstubAllGlobals()}
+          },60000)
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'eligibility.fixture.ts') -Encoding utf8NoBOM
+          $fixture='src/renderer/src/lib/agent-session/resume/history/review-unc-eligibility.test.ts'
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'eligibility.fixture.ts') -Destination $fixture
+          pnpm exec vitest run --config config/vitest.config.ts $fixture --reporter=verbose --maxWorkers=2
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
